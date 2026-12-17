@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/KeyedMutex.h"
 #include "core/SendLimiter.h"
 
 #include <httplib.h>
@@ -40,6 +41,10 @@ private:
     // EventHandler and shares it across every worker thread, which is what
     // makes one account's budget one budget.
     SendLimiter limits_;
+    // Held from the transaction-id lookup to its record, per transaction, so a
+    // retry that arrives while the first attempt is still running waits for it
+    // and then finds its event instead of storing the message a second time.
+    KeyedMutex txn_locks_;
     // The /sync token key, so /messages can accept a next_batch as `from`.
     // Derived the way SyncEngine derives its own (same secret, same server
     // name, so the same key), lazily for the same reason.
