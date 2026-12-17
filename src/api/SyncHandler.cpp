@@ -212,6 +212,28 @@ void SyncHandler::handle_sync(const httplib::Request& req, httplib::Response& re
             }
             return users;
         };
+        // Rooms this response tells the device somebody is typing in. Kept per
+        // device after the response is built, so that when a room's list goes
+        // empty the device is told so once (an m.typing with no user_ids)
+        // instead of never: a client only replaces its list when an m.typing
+        // arrives, so it showed the last name "typing" forever.
+        std::set<std::string> typing_now;
+        auto make_typing = [](const std::vector<std::string>& users) {
+            RoomEvent typing_event;
+            typing_event.type = std::string(event_type::kTyping);
+            typing_event.content.data = {{"user_ids", users}};
+            return typing_event;
+        };
+        // A room added to the response for its ephemeral alone still carries
+        // its counts: a client reads an absent unread_notifications as zero
+        // and cleared the badge of every room somebody started typing in.
+        auto ephemeral_only_room = [&](const std::string& room_id) {
+            JoinedRoom joined;
+            joined.unread_count = store_.count_unread(*user_id, room_id);
+            joined.highlight_count = store_.count_unread_mentions(*user_id, room_id);
+            return joined;
+        };
+
         // Add typing info to rooms already in the response
         for (auto& [room_id, joined] : response.rooms.join) {
             // Being IN rooms.join is not the same as being allowed to see what
@@ -238,11 +260,9 @@ void SyncHandler::handle_sync(const httplib::Request& req, httplib::Response& re
             if (typing_users.empty()) continue;
             if (!perms->can(*user_id, room_id, permission::kViewChannel)) continue;
             {
-                RoomEvent typing_event;
-                typing_event.type = std::string(event_type::kTyping);
-                typing_event.content.data = {{"user_ids", typing_users}};
                 joined.ephemeral = EphemeralEvents{};
-                joined.ephemeral->events.push_back(std::move(typing_event));
+                joined.ephemeral->events.push_back(make_typing(typing_users));
+                typing_now.insert(room_id);
             }
         }
 
@@ -257,14 +277,49 @@ void SyncHandler::handle_sync(const httplib::Request& req, httplib::Response& re
             if (typing_users.empty()) continue;
             if (!perms->can(*user_id, room_id, permission::kViewChannel)) continue;
             {
-                JoinedRoom joined;
-                RoomEvent typing_event;
-                typing_event.type = std::string(event_type::kTyping);
-                typing_event.content.data = {{"user_ids", typing_users}};
+                JoinedRoom joined = ephemeral_only_room(room_id);
                 joined.ephemeral = EphemeralEvents{};
-                joined.ephemeral->events.push_back(std::move(typing_event));
+                joined.ephemeral->events.push_back(make_typing(typing_users));
                 response.rooms.join[room_id] = std::move(joined);
+                typing_now.insert(room_id);
             }
+        }
+
+        // The rooms this device was last told somebody is typing in and is
+        // not now: one empty m.typing each. Only into a room the caller can
+        // still see; one they lost is dropped from their sidebar by the sync
+        // itself and must not come back for this. An initial sync starts the
+        // device from nothing, so it owes nothing.
+        std::set<std::string> typing_before;
+        const std::string typing_key = *user_id + '\x1f' + device_key;
+        {
+            std::lock_guard lock(restate_mutex_);
+            auto it = typing_sent_.find(typing_key);
+            if (it != typing_sent_.end()) {
+                if (!since.empty()) typing_before = std::move(it->second);
+                if (typing_now.empty()) {
+                    typing_sent_.erase(it);
+                } else {
+                    it->second = typing_now;
+                }
+            } else if (!typing_now.empty()) {
+                if (typing_sent_.size() >= kMaxCachedDevices) typing_sent_.clear();
+                typing_sent_[typing_key] = typing_now;
+            }
+        }
+        for (const auto& room_id : typing_before) {
+            if (typing_now.count(room_id)) continue;
+            if (std::find(joined_rooms.begin(), joined_rooms.end(), room_id) ==
+                joined_rooms.end()) {
+                continue;
+            }
+            if (!perms->can(*user_id, room_id, permission::kViewChannel)) continue;
+            auto it = response.rooms.join.find(room_id);
+            if (it == response.rooms.join.end()) {
+                it = response.rooms.join.emplace(room_id, ephemeral_only_room(room_id)).first;
+            }
+            if (!it->second.ephemeral) it->second.ephemeral = EphemeralEvents{};
+            it->second.ephemeral->events.push_back(make_typing({}));
         }
     }
 
