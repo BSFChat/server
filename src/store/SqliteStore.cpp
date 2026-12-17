@@ -2680,7 +2680,36 @@ int64_t SqliteStore::insert_event(const std::string& event_id, const std::string
             }
         }
 
+        // Server name/icon or screen-share caps: this write is now the
+        // server's copy, whichever room it was written into.
+        std::optional<ServerWideState> server_wide;
+        if (state_key && state_key->empty() && is_server_wide_state_type(event_type)) {
+            ServerWideState s;
+            s.event.event_id = event_id;
+            s.event.room_id = room_id;
+            s.event.sender = sender;
+            s.event.type = event_type;
+            s.event.state_key = std::string();
+            s.event.origin_server_ts = origin_server_ts;
+            auto content = nlohmann::json::parse(content_json, nullptr, false);
+            s.event.content.data =
+                content.is_discarded() ? nlohmann::json::object() : std::move(content);
+            s.stream_position = stream_pos;
+            record_server_wide_locked(s);
+            server_wide = std::move(s);
+        }
+
         exec("COMMIT");
+        if (server_wide && server_wide_loaded_) {
+            auto it = std::find_if(server_wide_.begin(), server_wide_.end(), [&](const auto& s) {
+                return s.event.type == server_wide->event.type;
+            });
+            if (it != server_wide_.end()) {
+                *it = std::move(*server_wide);
+            } else {
+                server_wide_.push_back(std::move(*server_wide));
+            }
+        }
         // Room state can bear on visibility (overrides, room type,
         // membership); a plain message, voice/call state or a topic cannot.
         // See visibility_generation() and state_type_affects_visibility().
@@ -3319,6 +3348,147 @@ std::optional<std::string> SqliteStore::get_server_state(const std::string& even
         return reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
     }
     return std::nullopt;
+}
+
+namespace {
+const std::string kServerWideMetaPrefix = "server_wide_state.";
+} // namespace
+
+bool SqliteStore::is_server_wide_state_type(std::string_view event_type) {
+    return event_type == event_type::kServerInfo || event_type == event_type::kServerScreenShare;
+}
+
+// Caller holds mutex_ and is inside a transaction. The content goes into
+// server_state, which find_orphaned_media() scans, so an icon stays alive
+// after the room that carried it is deleted. The rest of the event, which
+// server_state has no columns for, goes into server_meta.
+void SqliteStore::record_server_wide_locked(const ServerWideState& s) {
+    auto row = prepare(db_,
+        "INSERT INTO server_state (event_type, state_key, sender, content, updated_at) "
+        "VALUES (?, '', ?, ?, ?) "
+        "ON CONFLICT(event_type, state_key) DO UPDATE SET "
+        "  sender = excluded.sender, content = excluded.content, updated_at = excluded.updated_at");
+    const std::string content = s.event.content.data.dump();
+    sqlite3_bind_text(row.get(), 1, s.event.type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(row.get(), 2, s.event.sender.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(row.get(), 3, content.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(row.get(), 4, s.event.origin_server_ts);
+    if (sqlite3_step(row.get()) != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to record server-wide state: ") +
+                                 sqlite3_errmsg(db_));
+    }
+    const std::string where = nlohmann::json{{"event_id", s.event.event_id},
+                                             {"room_id", s.event.room_id},
+                                             {"stream_position", s.stream_position},
+                                             {"origin_server_ts", s.event.origin_server_ts}}
+                                  .dump();
+    const std::string key = kServerWideMetaPrefix + s.event.type;
+    auto meta = prepare(db_,
+        "INSERT INTO server_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+    sqlite3_bind_text(meta.get(), 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(meta.get(), 2, where.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(meta.get()) != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to record server-wide state: ") +
+                                 sqlite3_errmsg(db_));
+    }
+}
+
+void SqliteStore::load_server_wide_locked() {
+    server_wide_.clear();
+    for (const std::string_view type : {event_type::kServerInfo, event_type::kServerScreenShare}) {
+        const std::string type_str(type);
+        std::optional<ServerWideState> found;
+
+        // The recorded copy.
+        {
+            auto stmt = prepare(db_,
+                "SELECT m.value, s.sender, s.content FROM server_meta m "
+                "JOIN server_state s ON s.event_type = ? AND s.state_key = '' "
+                "WHERE m.key = ?");
+            const std::string key = kServerWideMetaPrefix + type_str;
+            sqlite3_bind_text(stmt.get(), 1, type_str.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 2, key.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                auto where = nlohmann::json::parse(column_text_or_empty(stmt.get(), 0), nullptr,
+                                                   false);
+                auto content = nlohmann::json::parse(column_text_or_empty(stmt.get(), 2),
+                                                     nullptr, false);
+                if (where.is_object() && !content.is_discarded()) {
+                    ServerWideState s;
+                    s.event.event_id = where.value("event_id", "");
+                    s.event.room_id = where.value("room_id", "");
+                    s.event.sender = column_text_or_empty(stmt.get(), 1);
+                    s.event.type = type_str;
+                    s.event.state_key = std::string();
+                    s.event.origin_server_ts = where.value("origin_server_ts", int64_t{0});
+                    s.event.content.data = std::move(content);
+                    s.stream_position = where.value("stream_position", int64_t{0});
+                    found = std::move(s);
+                }
+            }
+        }
+
+        // A database from before the copy was recorded: the newest event of
+        // the type in any room. One index probe per room
+        // (idx_events_room_type_state), not a scan of the events table.
+        if (!found) {
+            std::vector<std::string> rooms;
+            {
+                auto stmt = prepare(db_, "SELECT room_id FROM rooms");
+                while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    rooms.emplace_back(column_text_or_empty(stmt.get(), 0));
+                }
+            }
+            auto stmt = prepare(db_,
+                "SELECT event_id, room_id, sender, content, origin_server_ts, stream_position "
+                "FROM events WHERE room_id = ? AND event_type = ? AND state_key = '' "
+                "  AND signal_to IS NULL "
+                "ORDER BY stream_position DESC LIMIT 1");
+            for (const auto& room_id : rooms) {
+                sqlite3_reset(stmt.get());
+                sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt.get(), 2, type_str.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(stmt.get()) != SQLITE_ROW) continue;
+                const int64_t pos = sqlite3_column_int64(stmt.get(), 5);
+                if (found && found->stream_position >= pos) continue;
+                auto content =
+                    nlohmann::json::parse(column_text_or_empty(stmt.get(), 3), nullptr, false);
+                ServerWideState s;
+                s.event.event_id = column_text_or_empty(stmt.get(), 0);
+                s.event.room_id = column_text_or_empty(stmt.get(), 1);
+                s.event.sender = column_text_or_empty(stmt.get(), 2);
+                s.event.type = type_str;
+                s.event.state_key = std::string();
+                s.event.origin_server_ts = sqlite3_column_int64(stmt.get(), 4);
+                s.event.content.data =
+                    content.is_discarded() ? nlohmann::json::object() : std::move(content);
+                s.stream_position = pos;
+                found = std::move(s);
+            }
+            if (found) {
+                exec("BEGIN IMMEDIATE");
+                try {
+                    record_server_wide_locked(*found);
+                    exec("COMMIT");
+                } catch (...) {
+                    try {
+                        exec("ROLLBACK");
+                    } catch (...) {
+                    }
+                    throw;
+                }
+            }
+        }
+        if (found) server_wide_.push_back(std::move(*found));
+    }
+    server_wide_loaded_ = true;
+}
+
+std::vector<SqliteStore::ServerWideState> SqliteStore::get_server_wide_state() {
+    std::lock_guard lock(mutex_);
+    if (!server_wide_loaded_) load_server_wide_locked();
+    return server_wide_;
 }
 
 std::optional<std::string> SqliteStore::get_meta(const std::string& key) {

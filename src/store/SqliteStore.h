@@ -1086,6 +1086,30 @@ public:
     std::optional<std::string> get_server_state(const std::string& event_type,
                                                  const std::string& state_key);
 
+    // ── Server identity and screen-share caps: server-WIDE room state ──────
+    //
+    // bsfchat.server.info (name, icon) and bsfchat.server.screenshare (caps)
+    // are written as ordinary state events (state_key "") into whichever room
+    // the admin's client had active. Each room used to keep its own copy, so a
+    // member who could not see the room an edit landed in never heard of it,
+    // and an initial sync carried every room's copy, the oldest and newest
+    // alike, for the client to apply in whatever order it met them.
+    //
+    // The latest write of each type, in ANY room, is the authoritative copy.
+    // insert_event records it (server_state row for the content, so it outlives
+    // the room and keeps an icon referenced for the media reaper; server_meta
+    // for the event id, room, position and timestamp), in the same transaction
+    // as the event. A database from before this is backfilled on first read
+    // from the newest event of each type. SyncEngine delivers these copies to
+    // every member; see SyncEngine::apply_server_wide_state().
+    struct ServerWideState {
+        RoomEvent event;
+        int64_t stream_position = 0;
+    };
+    static bool is_server_wide_state_type(std::string_view event_type);
+    // One entry per type that has ever been written; cheap (in-memory).
+    std::vector<ServerWideState> get_server_wide_state();
+
     // Server metadata key/value store (migration markers etc.).
     std::optional<std::string> get_meta(const std::string& key);
     void set_meta(const std::string& key, const std::string& value);
@@ -1888,6 +1912,11 @@ private:
     // Kept so the file mode can be re-applied after a VACUUM replaces the file.
     std::string db_path_;
     std::mutex mutex_;
+    // get_server_wide_state()'s copy, under mutex_. Loaded on first use.
+    bool server_wide_loaded_ = false;
+    std::vector<ServerWideState> server_wide_;
+    void load_server_wide_locked();
+    void record_server_wide_locked(const ServerWideState& state);
     std::atomic<uint64_t> visibility_generation_{0};
     std::atomic<bool> fail_pooled_auth_for_test_{false};
     // Bumps visibility_generation_ when it goes out of scope, i.e. after the
