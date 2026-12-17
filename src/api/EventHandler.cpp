@@ -27,8 +27,8 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
-#include <regex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bsfchat {
@@ -45,9 +45,33 @@ int64_t now_ms() {
 // Very permissive URL detector used for the EMBED_LINKS gate. Matches any
 // http(s) URL token; we intentionally don't try to parse Markdown or HTML
 // — a single URL anywhere in the body triggers the check.
+//
+// Written by hand, and it must stay that way: this was
+// std::regex_search(body, R"(https?://[^\s<>"']+)"), and libstdc++ matches by
+// recursing once per character. One message whose formatted_body was a single
+// long "URL" overflowed the worker's stack and took the whole server down.
+// Never run std::regex over text a user sent.
 bool body_contains_url(const std::string& body) {
-    static const std::regex re(R"(https?://[^\s<>"']+)", std::regex::icase);
-    return std::regex_search(body, re);
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    const auto ends_url = [](char c) {
+        return c == ' ' || (c >= '\t' && c <= '\r') || c == '<' || c == '>' || c == '"' ||
+               c == '\'';
+    };
+    for (size_t colon = body.find("://"); colon != std::string::npos;
+         colon = body.find("://", colon + 1)) {
+        if (colon + 3 >= body.size() || ends_url(body[colon + 3])) continue;
+        const auto scheme_ends_here = [&](std::string_view scheme) {
+            if (colon < scheme.size()) return false;
+            for (size_t i = 0; i < scheme.size(); ++i) {
+                if (lower(body[colon - scheme.size() + i]) != scheme[i]) return false;
+            }
+            return true;
+        };
+        if (scheme_ends_here("http") || scheme_ends_here("https")) return true;
+    }
+    return false;
 }
 
 // Every field of an m.room.message whose text a client will put in front of a
