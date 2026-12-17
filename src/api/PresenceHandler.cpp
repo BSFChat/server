@@ -3,6 +3,7 @@
 #include "core/Config.h"
 #include "core/Utf8.h"
 #include "http/Middleware.h"
+#include "http/RateLimitResponse.h"
 #include "http/JsonIo.h"
 #include "store/SqliteStore.h"
 #include "sync/SyncEngine.h"
@@ -19,8 +20,9 @@ using json = nlohmann::json;
 
 PresenceHandler::PresenceHandler(SqliteStore& store,
                                   SyncEngine& sync_engine,
-                                  const Config& config)
-    : store_(store), sync_engine_(sync_engine), config_(config) {}
+                                  const Config& config, LimiterClock clock)
+    : store_(store), sync_engine_(sync_engine), config_(config),
+      limits_(config.send_limits, clock) {}
 
 void PresenceHandler::handle_put_presence(const httplib::Request& req,
                                            httplib::Response& res) {
@@ -100,7 +102,28 @@ void PresenceHandler::handle_put_presence(const httplib::Request& req,
     // string from anywhere else cannot do this again either.
     status_msg = truncate_utf8(status_msg, kMaxStatusMsgCodepoints);
 
+    // A restatement of what other clients already see (same presence, same
+    // status, entry still live) only refreshes activity: no stamp, no wake,
+    // and no charge against the budget. Clients re-send presence on a timer,
+    // and each PUT used to wake every co-member's /sync (review 2026-12).
     auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(mutex_);
+        auto it = entries_.find(*user_id);
+        if (it != entries_.end() && !is_expired_locked(it->second, now) &&
+            it->second.presence == presence && it->second.status_msg == status_msg) {
+            it->second.updated_at = now;
+            it->second.last_active_at = now;
+            res.status = 200;
+            res.set_content("{}", "application/json");
+            return;
+        }
+    }
+    if (const auto wait = limits_.acquire(SendLimiter::Bucket::kPresence, *user_id)) {
+        return send_rate_limited(res, wait,
+                                 SendLimiter::message_for(SendLimiter::Bucket::kPresence));
+    }
+
     {
         std::lock_guard lock(mutex_);
         auto& e = entries_[*user_id];

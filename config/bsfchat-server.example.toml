@@ -481,6 +481,13 @@ voice_limit = 120
 voice_state_limit = 240
 typing_limit = 120
 
+# Joining or leaving a channel yourself, and presence (online/away/status)
+# changes, per account per window. Each join or leave stores an event every
+# member downloads; each presence change wakes every co-member. Repeats that
+# change nothing are not counted.
+membership_limit = 60
+presence_limit = 60
+
 # --- How big one write may be (as opposed to how many) -----------------------
 #
 # The seven numbers above are rates: how OFTEN an account may do a thing. The

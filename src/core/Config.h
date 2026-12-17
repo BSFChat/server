@@ -394,6 +394,14 @@ struct SendLimitsConfig {
     int voice_limit = 120;
     int voice_state_limit = 240;
     int typing_limit = 120;
+    // Membership changes an account makes to itself (POST join, and PUT
+    // m.room.member on its own state key) and presence changes (PUT presence).
+    // A join or leave stores an m.room.member event every member downloads; a
+    // presence change wakes every co-member's /sync. A repeat that changes
+    // nothing (joining a room you are in, restating your presence) is answered
+    // without a write and is not counted.
+    int membership_limit = 60;
+    int presence_limit = 60;
 
     int window_seconds = 60;
 
