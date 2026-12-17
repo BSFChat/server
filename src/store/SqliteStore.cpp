@@ -762,9 +762,31 @@ void SqliteStore::initialize() {
     // After the migrations and outside any transaction — see the function.
     vacuum_freelist_once_locked(fresh_database);
 
+    // Once: media grants stranded by redactions from before redact_event()
+    // dropped the grants of a message's edits along with its own. A redacted
+    // row names no media any more, so no grant may hang off one. One statement
+    // (atomic on its own) that walks media_refs, which is far smaller than
+    // events, with a primary-key probe per row. Marker in server_meta for the
+    // reason vacuum_freelist_once_locked gives.
+    {
+        auto done = prepare(
+            db_, "SELECT 1 FROM server_meta WHERE key = 'maintenance.redacted_media_refs_purged'");
+        if (sqlite3_step(done.get()) != SQLITE_ROW) {
+            exec("DELETE FROM media_refs WHERE EXISTS (SELECT 1 FROM events e "
+                 "WHERE e.event_id = media_refs.event_id AND e.redacted_by IS NOT NULL)");
+            const int purged = sqlite3_changes(db_);
+            if (purged > 0) {
+                get_logger()->info("Dropped {} media grant(s) left on redacted events", purged);
+            }
+            exec("INSERT OR REPLACE INTO server_meta (key, value) "
+                 "VALUES ('maintenance.redacted_media_refs_purged', '1')");
+        }
+    }
+
     // Sessions that lapsed while the server was down, or were abandoned long
     // before this build existed (audit S3). See reap_expired_tokens_locked.
     reap_expired_tokens_locked(audit_now_ms(), /*force=*/true);
+    prune_transactions_locked(audit_now_ms(), /*force=*/true);
 
     // Load the monotonic stream counter, never letting it go backwards past
     // what the events table already contains (covers a database last written
@@ -3158,6 +3180,7 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
                 "       edited_by = NULL, redacted_by = ? "
                 " WHERE event_id = ? AND redacted_by IS NULL");
             auto drop_mentions = prepare(db_, "DELETE FROM event_mentions WHERE event_id = ?");
+            auto drop_media = prepare(db_, "DELETE FROM media_refs WHERE event_id = ?");
             for (size_t i = 1; i < family.size(); ++i) {
                 sqlite3_reset(strip.get());
                 sqlite3_bind_text(strip.get(), 1, redacted_by.c_str(), -1, SQLITE_TRANSIENT);
@@ -3170,6 +3193,13 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
                 sqlite3_reset(drop_mentions.get());
                 sqlite3_bind_text(drop_mentions.get(), 1, family[i].c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_step(drop_mentions.get());
+
+                // An edit that attached or kept an image has its own media
+                // grant; the stripped edit no longer names the object, so the
+                // grant goes with it, as the target's does below.
+                sqlite3_reset(drop_media.get());
+                sqlite3_bind_text(drop_media.get(), 1, family[i].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(drop_media.get());
 
                 // A replacement is not indexed as itself, so this is a no-op
                 // today. It goes through the one choke point anyway: if that
@@ -3234,6 +3264,26 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
     return true; // the row exists; already-redacted counts as success
 }
 
+void SqliteStore::prune_transactions_locked(int64_t now, bool force) {
+    // These records only absorb a client's retry of a request that did land.
+    // Nothing else reads them, and they were never deleted: one row per
+    // message and per redaction for the life of the server. A month is far
+    // past any retry a client makes, its outbox included.
+    constexpr int64_t kIntervalMs = 60LL * 60 * 1000;
+    if (!force && now - last_txn_prune_ms_ < kIntervalMs) return;
+    last_txn_prune_ms_ = now;
+    const int64_t cutoff = now - kTransactionRetentionMs;
+    int pruned = 0;
+    for (const char* sql : {"DELETE FROM event_transactions WHERE created_at < ?",
+                            "DELETE FROM redaction_transactions WHERE created_at < ?"}) {
+        auto del = prepare(db_, sql);
+        sqlite3_bind_int64(del.get(), 1, cutoff);
+        sqlite3_step(del.get());
+        pruned += sqlite3_changes(db_);
+    }
+    if (pruned > 0) get_logger()->info("Pruned {} old transaction record(s)", pruned);
+}
+
 std::optional<std::string> SqliteStore::get_transaction_event(const TransactionKey& key) {
     std::lock_guard lock(mutex_);
     auto stmt = prepare(db_,
@@ -3260,6 +3310,7 @@ void SqliteStore::record_transaction(const TransactionKey& key, const std::strin
     sqlite3_bind_text(stmt.get(), 4, key.txn_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 5, event_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
+    prune_transactions_locked(audit_now_ms(), /*force=*/false);
 }
 
 std::optional<std::string>
@@ -3294,6 +3345,7 @@ void SqliteStore::record_redaction_transaction(const RedactionKey& key,
     sqlite3_bind_text(stmt.get(), 5, key.txn_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 6, event_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
+    prune_transactions_locked(audit_now_ms(), /*force=*/false);
 }
 
 SqliteStore::ServerStateWrite SqliteStore::set_server_state(

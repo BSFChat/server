@@ -955,6 +955,8 @@ public:
     };
     std::optional<std::string> get_transaction_event(const TransactionKey& key);
     void record_transaction(const TransactionKey& key, const std::string& event_id);
+    // Kept this long; see prune_transactions_locked.
+    static constexpr int64_t kTransactionRetentionMs = 30LL * 24 * 60 * 60 * 1000;
 
     // Transaction-id idempotency for /redact, which is a SEPARATE namespace
     // from the one above and not an oversight. See migrate_v19: a shared
@@ -1813,6 +1815,10 @@ private:
     // past refresh_deadline_ms). Throttled to hourly unless `force`. Called
     // with mutex_ already held.
     void reap_expired_tokens_locked(int64_t now, bool force);
+    // Drops /send and /redact retry-dedup records older than
+    // kTransactionRetentionMs. At most hourly unless forced.
+    void prune_transactions_locked(int64_t now, bool force);
+    int64_t last_txn_prune_ms_ = 0;
     // get_user_by_token() with mutex_ held throughout: the path that may write
     // (reap an expired row, slide the expiry, stamp a bot's last use).
     std::optional<std::string> get_user_by_token_writing(const std::string& token_hash);
