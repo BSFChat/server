@@ -331,6 +331,14 @@ void SyncEngine::notify_new_event() {
     new_event_cv_.notify_all();
 }
 
+void SyncEngine::shutdown() {
+    {
+        std::lock_guard lock(wait_mutex_);
+        shutting_down_ = true;
+    }
+    new_event_cv_.notify_all();
+}
+
 void SyncEngine::notify_ephemeral() {
     {
         std::lock_guard lock(wait_mutex_);
@@ -447,7 +455,7 @@ void SyncEngine::record_shown(const std::string& shown_key, int64_t pos, ShownVi
         it = shown_log_.emplace(shown_key, std::deque<std::pair<int64_t, ShownViews>>{}).first;
     }
     auto& log = it->second;
-    // Same position again (an idle poll, a re-scan inside the wait): what the
+    // Same position again (an idle poll, a retried token): what the
     // device now holds under that token is the newer answer.
     for (auto& entry : log) {
         if (entry.first == pos) {
@@ -516,9 +524,10 @@ SyncResult SyncEngine::handle_sync_full(const std::string& user_id,
     // set on a delivered response is the complete one, and an invite that was
     // already outstanding when the client's token was minted is learned within
     // one poll instead of never.
-    auto deliver = [this, &user_id](SyncResult&& r) {
+    auto deliver = [this, &user_id, &shown_key](SyncResult&& r) {
         if (!r.response.direct_rooms) attach_direct_rooms(store_, user_id, r.response);
         attach_pending_invites(store_, config_, user_id, r.response);
+        if (r.shown_views) record_shown(shown_key, r.shown_pos, r.shown_views);
         return std::move(r);
     };
     // A response returned because something happened — the fan-out path,
@@ -657,10 +666,12 @@ SyncResult SyncEngine::handle_sync_full(const std::string& user_id,
             {
                 std::unique_lock lock(wait_mutex_);
                 signalled = new_event_cv_.wait_until(lock, deadline, [&] {
-                    return current_position_.load() > checked_pos || edu_changed_locked();
+                    return shutting_down_ || current_position_.load() > checked_pos ||
+                           edu_changed_locked();
                 });
+                if (shutting_down_) signalled = false;
             }
-            if (!signalled) break; // deadline passed with nothing for us
+            if (!signalled) break; // deadline passed with nothing for us, or shutdown
 
             // Sampled BEFORE the re-scan, for the livelock fallback at the
             // bottom of this loop. Sampling it after would be the same
@@ -1062,7 +1073,8 @@ SyncResult SyncEngine::build_incremental_sync(const std::string& user_id, int64_
     // could see but never opened. (A lost room the reader LEFT is the
     // departures pass's, above.)
     //
-    // Recorded under delivered_max, the position next_batch is built from.
+    // Recorded (by deliver()) under delivered_max, the position next_batch
+    // is built from.
     // It cannot spin: the next poll's `since` is that position, and its
     // record is the set this response has just restated.
     std::map<std::string, RoomView> gained_rooms;
@@ -1088,7 +1100,8 @@ SyncResult SyncEngine::build_incremental_sync(const std::string& user_id, int64_
                 result.leave[room_id] = LeftRoom{"no_access", {}};
             }
         }
-        record_shown(shown_key, delivered_max, now_views);
+        result.shown_views = now_views;
+        result.shown_pos = delivered_max;
     }
     for (const auto& [room_id, view] : gained_rooms) {
         auto& joined = response.rooms.join[room_id];
