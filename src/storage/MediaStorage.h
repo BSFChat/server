@@ -20,7 +20,8 @@ class MediaStorage {
 public:
     virtual ~MediaStorage() = default;
 
-    /// Upload file data. Returns the storage key/path used.
+    /// Upload file data. Returns the storage key/path used. Throws when the
+    /// object could not be stored whole; nothing is left under `media_id` then.
     virtual std::string upload(const std::string& media_id, const std::string& data,
                                const std::string& content_type, const std::string& filename) = 0;
 
@@ -60,7 +61,10 @@ public:
     virtual bool download_range(const std::string& media_id, size_t offset, size_t length,
                                 std::string& out) = 0;
 
-    /// Remove a stored file. Returns true if the file was deleted.
+    /// Remove a stored file. Returns true if the file was deleted, false if it
+    /// was not there. THROWS when it could not be deleted: MediaReaper drops
+    /// the database row on either return value, and the row is the only thing
+    /// that can ever find the bytes again.
     virtual bool remove(const std::string& media_id) = 0;
 };
 
