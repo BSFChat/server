@@ -18,6 +18,14 @@ defines `isPrivate` as exactly that deny bit. `SqliteStore::list_public_rooms()`
 ignores overrides, so auto-join force-joins every user into every private
 channel, and `backfill_auto_join` re-creates those rows on every boot.
 
+(Since December 2026 a client can send `"bsfchat.private": true` in the
+`createRoom` body instead of writing the override afterwards: the server writes
+the `@everyone` deny and a `user:<creator>` allow before anyone but the creator
+is in the room, needs only MANAGE_CHANNELS for it, and answers with
+`"bsfchat.private": true`. A reply without that key comes from an older server,
+and the client then writes the override itself. The model below is unchanged:
+it is still a public room with an override.)
+
 So **"joined but not permitted to view" is the normal steady state**, and a
 `room_members` row carries no privacy meaning whatsoever. Every response derived
 from membership is therefore a candidate disclosure, and the question to ask each
