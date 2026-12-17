@@ -6,6 +6,7 @@
 #include "api/RoomHandler.h"
 #include "auth/LocalAuth.h"
 #include "core/Config.h"
+#include "http/RequestGuard.h"
 #include "store/SqliteStore.h"
 #include "sync/SyncEngine.h"
 
@@ -220,4 +221,32 @@ TEST(LinkScan, StillFindsWhatTheRegexFoundAndNothingElse) {
                               "://", "http:/a", "http://\n", "ttp://a", "http://\"q"}) {
         EXPECT_EQ(send(plain), 200) << plain;
     }
+}
+
+// ── Route matching on long paths ───────────────────────────────────────────
+
+// httplib's route regexes recurse per character too; an 8 KB path against
+// /join/(.+) crashed a worker. The pre-routing guard refuses it first.
+TEST(PathCap, APathOverTheCapIsRefusedBeforeRouting) {
+    httplib::Request req;
+    req.path = "/_matrix/client/v3/join/" + std::string(8000, 'a');
+    auto refusal = refuse_long_path(req);
+    ASSERT_TRUE(refusal.has_value());
+    EXPECT_EQ(refusal->status, 414);
+
+    req.path = "/" + std::string(kMaxRequestPathBytes - 1, 'a');
+    EXPECT_FALSE(refuse_long_path(req).has_value());
+    req.path += "a";
+    EXPECT_TRUE(refuse_long_path(req).has_value());
+}
+
+// ── CORS ───────────────────────────────────────────────────────────────────
+
+TEST(Cors, PreflightAllowsPatch) {
+    httplib::Request req;
+    req.set_header("Origin", "https://app.example");
+    httplib::Response res;
+    apply_cors_headers(req, res, {"https://app.example"});
+    EXPECT_NE(res.get_header_value("Access-Control-Allow-Methods").find("PATCH"),
+              std::string::npos);
 }

@@ -110,6 +110,11 @@ void Server::register_routes() {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         apply_cors_headers(req, res, config_.cors_allowed_origins);
         clear_request_body_mark();
+        if (auto refusal = refuse_long_path(req)) {
+            res.status = refusal->status;
+            res.set_content(refusal->error.to_json().dump(), "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
         return httplib::Server::HandlerResponse::Unhandled;
     });
 

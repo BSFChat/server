@@ -79,6 +79,13 @@ std::optional<RequestRefusal> refuse_before_body(const httplib::Request& req,
     return std::nullopt;
 }
 
+std::optional<RequestRefusal> refuse_long_path(const httplib::Request& req) {
+    if (req.path.size() <= kMaxRequestPathBytes) return std::nullopt;
+    return RequestRefusal{414, MatrixError::too_large("Request path is longer than " +
+                                                      std::to_string(kMaxRequestPathBytes) +
+                                                      " bytes")};
+}
+
 void apply_cors_headers(const httplib::Request& req, httplib::Response& res,
                         const std::vector<std::string>& allowed_origins) {
     if (allowed_origins.empty()) return;
@@ -94,7 +101,7 @@ void apply_cors_headers(const httplib::Request& req, httplib::Response& res,
                                      [&](const std::string& o) { return ascii_lower(o) == want; });
     if (!allowed) return;
     res.set_header("Access-Control-Allow-Origin", origin);
-    res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type");
 }
 
