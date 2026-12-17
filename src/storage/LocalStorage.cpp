@@ -25,21 +25,40 @@ std::string LocalStorage::upload(const std::string& media_id, const std::string&
     auto log = get_logger();
 
     auto file_path = data_path(media_id);
-    {
-        std::ofstream ofs(file_path, std::ios::binary);
-        if (!ofs) {
-            throw std::runtime_error("Failed to open file for writing: " + file_path);
+    const auto meta_path = metadata_path(media_id);
+    const auto part_path = file_path + ".part";
+    // A full disk shows up in write(), or only in the flush close() does; an
+    // unchecked stream reported the upload stored and kept a truncated file.
+    // The object takes its real name last, once everything is known good.
+    try {
+        {
+            std::ofstream ofs(part_path, std::ios::binary);
+            if (!ofs) {
+                throw std::runtime_error("Failed to open file for writing: " + part_path);
+            }
+            ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+            ofs.close();
+            if (!ofs) {
+                throw std::runtime_error("Failed to write file: " + part_path);
+            }
         }
-        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-    }
 
-    // Write metadata (content_type on first line, filename on second)
-    {
-        std::ofstream meta(metadata_path(media_id));
-        if (!meta) {
-            throw std::runtime_error("Failed to write metadata for: " + media_id);
+        // Write metadata (content_type on first line, filename on second)
+        {
+            std::ofstream meta(meta_path);
+            meta << content_type << "\n" << filename << "\n";
+            meta.close();
+            if (!meta) {
+                throw std::runtime_error("Failed to write metadata for: " + media_id);
+            }
         }
-        meta << content_type << "\n" << filename << "\n";
+
+        std::filesystem::rename(part_path, file_path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(part_path, ignored);
+        std::filesystem::remove(meta_path, ignored);
+        throw;
     }
 
     log->debug("LocalStorage: stored {} ({} bytes)", media_id, data.size());

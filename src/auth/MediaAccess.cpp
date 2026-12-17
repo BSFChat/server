@@ -48,6 +48,18 @@ bool MediaAccess::may_read(const std::string& user_id, const std::string& media_
     // The whole URI, not the bare id — see SqliteStore::get_media_rooms().
     const std::string mxc_uri = "mxc://" + config_.server_name + "/" + media_id;
 
+    // 1c. The server's current icon. Every member is sent it as the server's
+    //     identity (SqliteStore::ServerWideState), including members who
+    //     cannot see the room it was written in.
+    for (const auto& s : store_.get_server_wide_state()) {
+        if (s.event.type != event_type::kServerInfo) continue;
+        const auto& content = s.event.content.data;
+        if (content.is_object() && content.contains("avatar") && content["avatar"].is_string() &&
+            content["avatar"].get<std::string>() == mxc_uri) {
+            return true;
+        }
+    }
+
     // 2. VIEW_CHANNEL in any room where a surviving event names this object.
     //    One object can legitimately be in several rooms (a forward, a repost),
     //    and access to any one of those rooms is access to the bytes, because

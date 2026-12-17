@@ -961,6 +961,8 @@ public:
     };
     std::optional<std::string> get_transaction_event(const TransactionKey& key);
     void record_transaction(const TransactionKey& key, const std::string& event_id);
+    // Kept this long; see prune_transactions_locked.
+    static constexpr int64_t kTransactionRetentionMs = 30LL * 24 * 60 * 60 * 1000;
 
     // Transaction-id idempotency for /redact, which is a SEPARATE namespace
     // from the one above and not an oversight. See migrate_v19: a shared
@@ -1091,6 +1093,30 @@ public:
                                       const ExpectedServerState* expected = nullptr);
     std::optional<std::string> get_server_state(const std::string& event_type,
                                                  const std::string& state_key);
+
+    // ── Server identity and screen-share caps: server-WIDE room state ──────
+    //
+    // bsfchat.server.info (name, icon) and bsfchat.server.screenshare (caps)
+    // are written as ordinary state events (state_key "") into whichever room
+    // the admin's client had active. Each room used to keep its own copy, so a
+    // member who could not see the room an edit landed in never heard of it,
+    // and an initial sync carried every room's copy, the oldest and newest
+    // alike, for the client to apply in whatever order it met them.
+    //
+    // The latest write of each type, in ANY room, is the authoritative copy.
+    // insert_event records it (server_state row for the content, so it outlives
+    // the room and keeps an icon referenced for the media reaper; server_meta
+    // for the event id, room, position and timestamp), in the same transaction
+    // as the event. A database from before this is backfilled on first read
+    // from the newest event of each type. SyncEngine delivers these copies to
+    // every member; see SyncEngine::apply_server_wide_state().
+    struct ServerWideState {
+        RoomEvent event;
+        int64_t stream_position = 0;
+    };
+    static bool is_server_wide_state_type(std::string_view event_type);
+    // One entry per type that has ever been written; cheap (in-memory).
+    std::vector<ServerWideState> get_server_wide_state();
 
     // Server metadata key/value store (migration markers etc.).
     std::optional<std::string> get_meta(const std::string& key);
@@ -1276,7 +1302,9 @@ public:
     // sent. Excludes m.replace replacements (editing a message used to bump
     // everyone else's badge as if it were a new message) and redacted events (a
     // deleted message must not keep a badge lit for content nobody can read).
+    // At most kUnreadCountCap: past that it stops counting.
     int count_unread(const std::string& user_id, const std::string& room_id);
+    static constexpr int kUnreadCountCap = 1000;
 
     // Has anybody ever sent a message in this room? Existence, not a count:
     // the only caller asks "is this a channel with content in it", and that is
@@ -1793,6 +1821,10 @@ private:
     // past refresh_deadline_ms). Throttled to hourly unless `force`. Called
     // with mutex_ already held.
     void reap_expired_tokens_locked(int64_t now, bool force);
+    // Drops /send and /redact retry-dedup records older than
+    // kTransactionRetentionMs. At most hourly unless forced.
+    void prune_transactions_locked(int64_t now, bool force);
+    int64_t last_txn_prune_ms_ = 0;
     // get_user_by_token() with mutex_ held throughout: the path that may write
     // (reap an expired row, slide the expiry, stamp a bot's last use).
     std::optional<std::string> get_user_by_token_writing(const std::string& token_hash);
@@ -1894,6 +1926,11 @@ private:
     // Kept so the file mode can be re-applied after a VACUUM replaces the file.
     std::string db_path_;
     std::mutex mutex_;
+    // get_server_wide_state()'s copy, under mutex_. Loaded on first use.
+    bool server_wide_loaded_ = false;
+    std::vector<ServerWideState> server_wide_;
+    void load_server_wide_locked();
+    void record_server_wide_locked(const ServerWideState& state);
     std::atomic<uint64_t> visibility_generation_{0};
     std::atomic<bool> fail_pooled_auth_for_test_{false};
     // Bumps visibility_generation_ when it goes out of scope, i.e. after the

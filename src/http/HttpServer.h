@@ -1,8 +1,10 @@
 #pragma once
 
 #include <httplib.h>
+#include <atomic>
 #include <string>
 #include <memory>
+#include <mutex>
 
 namespace bsfchat {
 
@@ -22,7 +24,10 @@ public:
     void bind();
     int port() const { return port_; }
 
+    // Serves until stop(). Returns at once if stop() was already called.
     void start();
+    // Safe from any thread and at any time, including before start(). Final:
+    // a stopped server does not start again.
     void stop();
 
 private:
@@ -30,6 +35,9 @@ private:
     std::string bind_address_;
     int port_;
     bool bound_ = false;
+    std::atomic<bool> stop_requested_{false};
+    std::mutex stop_mutex_;
+    bool stopped_ = false;
     int workers_;
     int max_workers_;
 };

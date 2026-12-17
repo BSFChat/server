@@ -388,7 +388,7 @@ bool S3Client::delete_object(const std::string& key) {
     auto res = client->Delete(path, headers);
     if (!res) {
         log->error("S3 DELETE failed for {}: connection error", key);
-        return false;
+        throw std::runtime_error("S3 DELETE failed: connection error");
     }
 
     if (res->status >= 200 && res->status < 300) {
@@ -396,8 +396,11 @@ bool S3Client::delete_object(const std::string& key) {
         return true;
     }
 
+    // S3 itself answers 204 for a missing key; some compatible stores say 404.
+    if (res->status == 404) return false;
+
     log->error("S3 DELETE {} failed: HTTP {}", key, res->status);
-    return false;
+    throw std::runtime_error("S3 DELETE failed: HTTP " + std::to_string(res->status));
 }
 
 bool S3Client::head_object(const std::string& key, std::string* content_type,

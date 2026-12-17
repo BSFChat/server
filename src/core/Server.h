@@ -8,6 +8,7 @@
 #include "sync/SyncEngine.h"
 
 #include <memory>
+#include <mutex>
 
 namespace bsfchat {
 
@@ -21,7 +22,10 @@ public:
     explicit Server(Config config);
     ~Server();
 
+    // Blocks while serving. Returns without serving if stop() came first.
     void start();
+    // Callable from any ordinary thread while start() runs, at any stage of
+    // it. NOT from a signal handler: it locks and joins.
     void stop();
 
     Config& config() { return config_; }
@@ -30,6 +34,9 @@ public:
 
 private:
     void register_routes();
+
+    std::mutex lifecycle_mutex_;
+    bool stopping_ = false;  // under lifecycle_mutex_
 
     Config config_;
     // Declared before store_ so it is released after the store closes. See

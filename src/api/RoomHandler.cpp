@@ -1473,12 +1473,21 @@ void RoomHandler::handle_join(const httplib::Request& req, httplib::Response& re
                                      SendLimiter::message_for(SendLimiter::Bucket::kMembership));
         }
 
+        // Everything already in the room counts as read for a newcomer, as for
+        // an auto-join (AutoJoin.cpp); with no marker its whole history was
+        // unread. Not for a member whose row already says join (a repair):
+        // that would mark their unread read.
+        const bool was_joined =
+            store_.get_membership(room_id, *user_id) == std::string(membership::kJoin);
+        const int64_t mark_pos = store_.get_room_max_stream_position(room_id);
+
         store_.set_membership(room_id, *user_id, std::string(membership::kJoin));
 
         auto join_content =
             member_event_content(store_, *user_id, std::string(membership::kJoin));
         emit_state_event(room_id, *user_id, std::string(event_type::kRoomMember), *user_id,
                          join_content);
+        if (!was_joined) store_.set_read_marker(*user_id, room_id, mark_pos);
     }
 
     // A 200 that says what it does NOT mean.

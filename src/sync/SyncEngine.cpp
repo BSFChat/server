@@ -9,6 +9,8 @@
 #include <bsfchat/Constants.h>
 #include <bsfchat/Permissions.h>
 
+#include <algorithm>
+#include <functional>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -273,6 +275,80 @@ std::optional<AccountDataEvent> fully_read_event(SqliteStore& store,
                        {std::string(fully_read::kOriginServerTs), marked->origin_server_ts}}};
 }
 
+// Server name/icon (bsfchat.server.info) and screen-share caps
+// (bsfchat.server.screenshare) are SERVER-wide, whatever room they were
+// written into: see SqliteStore::ServerWideState. On the wire they stay what
+// every client already parses, a state event of that type (state_key "") in
+// some joined room's `state.events`, so old clients need nothing new:
+//
+//   * A copy that is not the server's current one is removed from every
+//     room's `state.events` (timelines are history and are left alone). An
+//     initial sync used to carry each room's own copy, stale ones included,
+//     and a client applied whichever it met last.
+//   * The current copy is delivered once: on an initial sync, and on the
+//     incremental sync whose range (since_pos, upto_pos] contains its write.
+//     If the response does not already hold it (the reader can see the room
+//     it was written in), it is added to `state.events` of the room it was
+//     written in if that room is in the response with full view, else of the
+//     last such room in the response, else of `fallback_room()`. Its
+//     `room_id` field still names the room it was written in.
+//
+// `since_pos` < 0 means an initial sync. Runs before the unread-count pass,
+// so a room added here gets its counts like any other.
+void apply_server_wide_state(SqliteStore& store, SyncResponse& response, int64_t since_pos,
+                             int64_t upto_pos,
+                             const std::function<bool(const std::string&)>& is_full,
+                             const std::function<std::optional<std::string>()>& fallback_room) {
+    const auto current = store.get_server_wide_state();
+    if (current.empty()) return;
+    auto is_current = [&](const RoomEvent& ev) {
+        for (const auto& s : current) {
+            if (s.event.event_id == ev.event_id) return true;
+        }
+        return false;
+    };
+    for (auto& [room_id, joined] : response.rooms.join) {
+        (void)room_id;
+        auto& events = joined.state.events;
+        events.erase(std::remove_if(events.begin(), events.end(),
+                                    [&](const RoomEvent& ev) {
+                                        return ev.state_key && ev.state_key->empty() &&
+                                               SqliteStore::is_server_wide_state_type(ev.type) &&
+                                               !is_current(ev);
+                                    }),
+                     events.end());
+    }
+    for (const auto& s : current) {
+        if (since_pos >= 0 && (s.stream_position <= since_pos || s.stream_position > upto_pos)) {
+            continue;
+        }
+        bool present = false;
+        for (const auto& [room_id, joined] : response.rooms.join) {
+            (void)room_id;
+            for (const auto* list : {&joined.state.events, &joined.timeline.events}) {
+                for (const auto& ev : *list) {
+                    if (ev.event_id == s.event.event_id) present = true;
+                }
+            }
+        }
+        if (present) continue;
+        std::optional<std::string> target;
+        if (response.rooms.join.count(s.event.room_id) && is_full(s.event.room_id)) {
+            target = s.event.room_id;
+        } else {
+            for (auto it = response.rooms.join.rbegin(); it != response.rooms.join.rend(); ++it) {
+                if (is_full(it->first)) {
+                    target = it->first;
+                    break;
+                }
+            }
+        }
+        if (!target) target = fallback_room();
+        if (!target) continue;
+        response.rooms.join[*target].state.events.push_back(s.event);
+    }
+}
+
 } // namespace
 
 SyncEngine::SyncEngine(SqliteStore& store, const Config& config)
@@ -327,6 +403,14 @@ void SyncEngine::notify_new_event() {
         if (pos > current_position_.load()) {
             current_position_ = pos;
         }
+    }
+    new_event_cv_.notify_all();
+}
+
+void SyncEngine::shutdown() {
+    {
+        std::lock_guard lock(wait_mutex_);
+        shutting_down_ = true;
     }
     new_event_cv_.notify_all();
 }
@@ -447,7 +531,7 @@ void SyncEngine::record_shown(const std::string& shown_key, int64_t pos, ShownVi
         it = shown_log_.emplace(shown_key, std::deque<std::pair<int64_t, ShownViews>>{}).first;
     }
     auto& log = it->second;
-    // Same position again (an idle poll, a re-scan inside the wait): what the
+    // Same position again (an idle poll, a retried token): what the
     // device now holds under that token is the newer answer.
     for (auto& entry : log) {
         if (entry.first == pos) {
@@ -516,9 +600,10 @@ SyncResult SyncEngine::handle_sync_full(const std::string& user_id,
     // set on a delivered response is the complete one, and an invite that was
     // already outstanding when the client's token was minted is learned within
     // one poll instead of never.
-    auto deliver = [this, &user_id](SyncResult&& r) {
+    auto deliver = [this, &user_id, &shown_key](SyncResult&& r) {
         if (!r.response.direct_rooms) attach_direct_rooms(store_, user_id, r.response);
         attach_pending_invites(store_, config_, user_id, r.response);
+        if (r.shown_views) record_shown(shown_key, r.shown_pos, r.shown_views);
         return std::move(r);
     };
     // A response returned because something happened — the fan-out path,
@@ -657,10 +742,12 @@ SyncResult SyncEngine::handle_sync_full(const std::string& user_id,
             {
                 std::unique_lock lock(wait_mutex_);
                 signalled = new_event_cv_.wait_until(lock, deadline, [&] {
-                    return current_position_.load() > checked_pos || edu_changed_locked();
+                    return shutting_down_ || current_position_.load() > checked_pos ||
+                           edu_changed_locked();
                 });
+                if (shutting_down_) signalled = false;
             }
-            if (!signalled) break; // deadline passed with nothing for us
+            if (!signalled) break; // deadline passed with nothing for us, or shutdown
 
             // Sampled BEFORE the re-scan, for the livelock fallback at the
             // bottom of this loop. Sampling it after would be the same
@@ -786,6 +873,13 @@ SyncResponse SyncEngine::build_initial_sync(const std::string& user_id,
 
         response.rooms.join[room_id] = std::move(joined);
     }
+
+    apply_server_wide_state(
+        store_, response, -1, head_before_scan,
+        [&](const std::string& room_id) {
+            return response.rooms.join.count(room_id) && !stubbed.count(room_id);
+        },
+        [] { return std::optional<std::string>(); });
 
     // One grouped query for mentions across every room, rather than one per
     // room inside the loop — each store call serialises behind the store's
@@ -1062,7 +1156,8 @@ SyncResult SyncEngine::build_incremental_sync(const std::string& user_id, int64_
     // could see but never opened. (A lost room the reader LEFT is the
     // departures pass's, above.)
     //
-    // Recorded under delivered_max, the position next_batch is built from.
+    // Recorded (by deliver()) under delivered_max, the position next_batch
+    // is built from.
     // It cannot spin: the next poll's `since` is that position, and its
     // record is the set this response has just restated.
     std::map<std::string, RoomView> gained_rooms;
@@ -1088,7 +1183,8 @@ SyncResult SyncEngine::build_incremental_sync(const std::string& user_id, int64_
                 result.leave[room_id] = LeftRoom{"no_access", {}};
             }
         }
-        record_shown(shown_key, delivered_max, now_views);
+        result.shown_views = now_views;
+        result.shown_pos = delivered_max;
     }
     for (const auto& [room_id, view] : gained_rooms) {
         auto& joined = response.rooms.join[room_id];
@@ -1153,6 +1249,23 @@ SyncResult SyncEngine::build_incremental_sync(const std::string& user_id, int64_
             response.rooms.join[marker.room_id].account_data.push_back(std::move(*event));
         }
     }
+
+    // A server name/icon or screen-share write in a room this reader cannot
+    // see still reaches them; and a gained room's state dump does not carry
+    // that room's stale copy. Before the counts pass, so a room added here
+    // carries its counts.
+    apply_server_wide_state(
+        store_, response, since_pos, delivered_max,
+        [&](const std::string& room_id) {
+            return view_of(room_id) == RoomView::kFull &&
+                   membership_of(room_id) == std::string(membership::kJoin);
+        },
+        [&]() -> std::optional<std::string> {
+            for (const auto& room_id : store_.get_joined_rooms(user_id)) {
+                if (view_of(room_id) == RoomView::kFull) return room_id;
+            }
+            return std::nullopt;
+        });
 
     auto mentions = store_.get_unread_mention_counts(user_id);
     for (auto& [room_id, joined] : response.rooms.join) {

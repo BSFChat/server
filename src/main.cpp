@@ -4,17 +4,24 @@
 #include "core/Server.h"
 #include "core/Version.h"
 
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <iostream>
-#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
-static std::unique_ptr<bsfchat::Server> g_server;
 __attribute__((used)) static const char g_build_tag[] = "Bullshit Free Chat";
 
+// All the handler may do is note the request. It used to call Server::stop()
+// itself, which locks mutexes and joins threads: on whatever thread the signal
+// landed, that could deadlock against a lock the thread already held.
+static std::atomic<bool> g_stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
 void signal_handler(int) {
-    if (g_server) g_server->stop();
+    g_stop_requested = true;
 }
 
 int main(int argc, char* argv[]) {
@@ -122,8 +129,32 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signal_handler);
 
     try {
-        g_server = std::make_unique<bsfchat::Server>(std::move(config));
-        g_server->start();
+        bsfchat::Server server(std::move(config));
+
+        // Turns the flag into a stop() on an ordinary thread. A signal that
+        // arrived while the constructor was migrating the database is seen on
+        // the first look.
+        std::atomic<bool> done{false};
+        std::thread stopper([&] {
+            while (!done.load()) {
+                if (g_stop_requested.load()) {
+                    server.stop();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+        // Joined on every way out, before `server` goes.
+        struct Join {
+            std::atomic<bool>& done;
+            std::thread& thread;
+            ~Join() {
+                done = true;
+                thread.join();
+            }
+        } join{done, stopper};
+
+        server.start();
     } catch (const std::exception& e) {
         log->error("Server error: {}", e.what());
         return 1;
