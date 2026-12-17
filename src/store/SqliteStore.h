@@ -1294,7 +1294,9 @@ public:
     // sent. Excludes m.replace replacements (editing a message used to bump
     // everyone else's badge as if it were a new message) and redacted events (a
     // deleted message must not keep a badge lit for content nobody can read).
+    // At most kUnreadCountCap: past that it stops counting.
     int count_unread(const std::string& user_id, const std::string& room_id);
+    static constexpr int kUnreadCountCap = 1000;
 
     // Has anybody ever sent a message in this room? Existence, not a count:
     // the only caller asks "is this a channel with content in it", and that is

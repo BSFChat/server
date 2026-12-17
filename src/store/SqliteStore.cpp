@@ -2886,12 +2886,16 @@ std::vector<RoomEvent> SqliteStore::get_state_events(const std::string& room_id)
     //
     // See store/CallSignalling.h for what the rule is and why.
     auto stmt = rd.prepare(
+        // `latest CROSS JOIN events`: SQLite keeps the left table outermost, so
+        // each (type, key) is one probe of the stream_position index. As an
+        // INNER JOIN the planner drove from `events` and walked every event
+        // in the room, messages and all (30-65 ms per 100k).
         "SELECT e.event_id, e.room_id, e.sender, e.event_type, e.state_key, e.content, e.origin_server_ts "
-        "FROM events e "
-        "INNER JOIN (SELECT event_type, state_key, MAX(stream_position) as max_pos "
+        "FROM (SELECT event_type, state_key, MAX(stream_position) as max_pos "
         "            FROM events WHERE room_id = ? AND state_key IS NOT NULL "
         "                          AND signal_to IS NULL "
         "            GROUP BY event_type, state_key) latest "
+        "CROSS JOIN events e "
         "ON e.event_type = latest.event_type AND e.state_key = latest.state_key AND e.stream_position = latest.max_pos "
         "WHERE e.room_id = ? AND e.signal_to IS NULL");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -3543,12 +3547,13 @@ std::vector<RoomEvent> SqliteStore::get_invite_state(const std::string& room_id,
                 "' AND state_key = ?2))";
         return "SELECT e.event_id, e.room_id, e.sender, e.event_type, e.state_key, e.content, "
                "       e.origin_server_ts, e.stream_position "
-               "FROM events e "
-               "INNER JOIN (SELECT event_type, state_key, MAX(stream_position) AS max_pos "
+               // CROSS JOIN for the reason get_state_events gives.
+               "FROM (SELECT event_type, state_key, MAX(stream_position) AS max_pos "
                "            FROM events "
                "            WHERE room_id = ?1 AND state_key IS NOT NULL "
                "              AND " + want + " "
                "            GROUP BY event_type, state_key) latest "
+               "CROSS JOIN events e "
                "ON e.event_type = latest.event_type AND e.state_key = latest.state_key "
                "   AND e.stream_position = latest.max_pos "
                "WHERE e.room_id = ?1";
@@ -4018,8 +4023,13 @@ int SqliteStore::count_unread(const std::string& user_id, const std::string& roo
     // `redacted_by IS NULL` — the same bug in the other direction: a deleted
     // message kept its badge lit forever, inviting the reader to open a room to
     // find content that no longer exists.
+    //
+    // Capped at kUnreadCountCap. It runs per member per message (sync) and per
+    // pusher (PushService), and a member who has never read a busy channel
+    // made it count the channel's whole history every time; a badge shows
+    // "99+" long before the cap.
     auto stmt = rd.prepare(
-        "SELECT COUNT(*) FROM events "
+        "SELECT COUNT(*) FROM (SELECT 1 FROM events "
         "WHERE room_id = ? AND event_type = 'm.room.message' "
         "AND sender != ? "
         "AND replaces IS NULL "
@@ -4034,12 +4044,14 @@ int SqliteStore::count_unread(const std::string& user_id, const std::string& roo
         // nothing to read. Same clause in all three count queries and in
         // PushService, for the same reason.
         "AND NOT EXISTS (SELECT 1 FROM ignored_users iu "
-        "                 WHERE iu.user_id = ? AND iu.ignored_user_id = events.sender)");
+        "                 WHERE iu.user_id = ? AND iu.ignored_user_id = events.sender) "
+        "LIMIT ?)");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 3, user_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 4, room_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 5, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 6, kUnreadCountCap);
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
         return sqlite3_column_int(stmt.get(), 0);
     }
@@ -4335,12 +4347,23 @@ int SqliteStore::get_channel_slowmode(const std::string& room_id) {
 int64_t SqliteStore::get_last_message_ts(const std::string& user_id, const std::string& room_id) {
     std::lock_guard lock(mutex_);
     std::string type(event_type::kRoomMessage);
+    // Newest first along idx_events_room_stream, over the room's newest
+    // kSlowmodeScanMessages messages only: MAX(origin_server_ts) over the
+    // whole room walked every event in it on each send to a slowmode channel.
+    // Past that many messages from others the sender is treated as having
+    // none in the window. Every one of those messages is itself held to the
+    // channel's slowmode (only MANAGE_MESSAGES is exempt), so getting there
+    // inside one window takes about as many active posters.
+    constexpr int kSlowmodeScanMessages = 1000;
     auto stmt = prepare(db_,
-        "SELECT MAX(origin_server_ts) FROM events "
-        "WHERE room_id = ? AND sender = ? AND event_type = ?");
+        "SELECT MAX(origin_server_ts) FROM ("
+        "  SELECT sender, origin_server_ts FROM events "
+        "  WHERE room_id = ? AND event_type = ? ORDER BY stream_position DESC LIMIT ?) "
+        "WHERE sender = ?");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt.get(), 3, type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 3, kSlowmodeScanMessages);
+    sqlite3_bind_text(stmt.get(), 4, user_id.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) return 0;
     if (sqlite3_column_type(stmt.get(), 0) == SQLITE_NULL) return 0;
     return sqlite3_column_int64(stmt.get(), 0);
