@@ -440,6 +440,10 @@ PushService::DrainResult PushService::drain_once() {
     if (batch.empty()) return result;
 
     for (const auto& item : batch) {
+        // Shutting down: each item can cost a full gateway timeout and stop()
+        // waits for this thread. What is left keeps its row and goes out when
+        // the lease runs out, like after a crash.
+        if (stopping_.load()) break;
         // The allowlist is re-checked at delivery, not only at /pushers/set. A
         // pusher registered while the allowlist was default-open (audit-data
         // finding 6), or before the operator removed a gateway or turned off
@@ -514,6 +518,10 @@ PushService::DrainResult PushService::drain_once() {
 void PushService::worker_loop() {
     while (running_.load()) {
         DrainResult result;
+        // Sampled BEFORE the drain: a push queued while it runs (after its
+        // claim) must not be mistaken for one it already saw, or it sits out a
+        // whole poll interval.
+        const uint64_t seen = wake_seq_.load();
         try {
             result = drain_once();
         } catch (const std::exception& e) {
@@ -525,7 +533,6 @@ void PushService::worker_loop() {
         // Something was delivered this pass, so there may be more due right now.
         if (result.delivered > 0 || result.failed > 0) continue;
 
-        const uint64_t seen = wake_seq_.load();
         std::unique_lock lock(wake_mutex_);
         wake_cv_.wait_for(lock, std::chrono::milliseconds(config_.push.worker_poll_ms),
                           [&] { return !running_.load() || wake_seq_.load() != seen; });
@@ -538,6 +545,7 @@ void PushService::start() {
         return;
     }
     if (running_.exchange(true)) return;
+    stopping_ = false;
     worker_ = std::thread([this] { worker_loop(); });
     get_logger()->info(
         "Push delivery worker started (gateway-agnostic; {} queued notification(s) pending)",
@@ -545,7 +553,13 @@ void PushService::start() {
 }
 
 void PushService::stop() {
-    if (!running_.exchange(false)) return;
+    {
+        // Under the worker's wait lock, or the notify can land between its
+        // predicate check and its block and be lost.
+        std::lock_guard lock(wake_mutex_);
+        if (!running_.exchange(false)) return;
+        stopping_ = true;
+    }
     wake_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
 }
