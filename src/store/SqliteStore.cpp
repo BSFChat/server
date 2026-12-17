@@ -861,6 +861,19 @@ void SqliteStore::update_password_hash(const std::string& user_id, const std::st
     sqlite3_step(stmt.get());
 }
 
+bool SqliteStore::replace_password_hash_if(const std::string& user_id,
+                                           const std::string& expected,
+                                           const std::string& password_hash) {
+    std::lock_guard lock(mutex_);
+    auto stmt = prepare(db_,
+        "UPDATE users SET password_hash = ? WHERE user_id = ? AND password_hash = ? "
+        "AND deactivated_at IS NULL");
+    sqlite3_bind_text(stmt.get(), 1, password_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 3, expected.c_str(), -1, SQLITE_TRANSIENT);
+    return sqlite3_step(stmt.get()) == SQLITE_DONE && sqlite3_changes(db_) > 0;
+}
+
 std::optional<std::string> SqliteStore::get_password_hash(const std::string& user_id) {
     std::lock_guard lock(mutex_);
     // `kind = 'user'` is load-bearing, not a tidy-up. It is what makes "a bot can

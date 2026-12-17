@@ -192,6 +192,12 @@ public:
     // Replaces the stored hash (used to transparently upgrade a hash that was
     // generated with a weaker cost factor at the next successful login).
     void update_password_hash(const std::string& user_id, const std::string& password_hash);
+    // Compare-and-swap form for the login-time rehash: writes `password_hash`
+    // only while the stored hash is still `expected`, so a password change that
+    // lands while the login is busy in PBKDF2 is never overwritten with a hash
+    // of the old password. True when it wrote.
+    bool replace_password_hash_if(const std::string& user_id, const std::string& expected,
+                                  const std::string& password_hash);
     bool user_exists(const std::string& user_id);
 
     // Lookalike-username policy. The user id of an account whose localpart

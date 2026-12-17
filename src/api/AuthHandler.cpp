@@ -290,7 +290,12 @@ void AuthHandler::handle_versions(const httplib::Request& req, httplib::Response
     // `unstable_features` is a map of string->BOOLEAN per the spec, so
     // the version string cannot live there; we advertise the capability
     // flag there and put the string beside it.
-    resp["unstable_features"] = {{"bsfchat.server", true}};
+    //
+    // `bsfchat.private_channels`: POST /createRoom accepts "bsfchat.private"
+    // and writes the private overrides itself, needing only MANAGE_CHANNELS
+    // (see handle_create_room). A client offers "private" to a creator
+    // without MANAGE_ROLES only when it sees this.
+    resp["unstable_features"] = {{"bsfchat.server", true}, {"bsfchat.private_channels", true}};
 
     // The size ceilings this server ENFORCES on a send, in bytes, so a client
     // can refuse an oversize message before it is sent instead of having it
@@ -461,13 +466,25 @@ void AuthHandler::handle_login(const httplib::Request& req, httplib::Response& r
         // factor. The cost is recorded in the stored hash, so old hashes keep
         // verifying; this is the only moment we hold the plaintext and can
         // re-derive at the current cost.
+        //
+        // Only over the hash that was verified: PBKDF2 takes long enough for a
+        // password change to land in between, and an unconditional write here
+        // put a hash of the OLD password back over it (review 2026-12).
+        std::string verified_hash = *hash;
         auto stored_cost = password_hash_cost(*hash);
         if (stored_cost && *stored_cost < config_.password_hash_cost) {
             try {
-                store_.update_password_hash(
-                    user_id, hash_password(login_req.password, config_.password_hash_cost));
-                get_logger()->info("Upgraded password hash cost {} -> {} for {}",
-                                   *stored_cost, config_.password_hash_cost, user_id);
+                auto upgraded = hash_password(login_req.password, config_.password_hash_cost);
+                if (store_.replace_password_hash_if(user_id, *hash, upgraded)) {
+                    verified_hash = std::move(upgraded);
+                    get_logger()->info("Upgraded password hash cost {} -> {} for {}",
+                                       *stored_cost, config_.password_hash_cost, user_id);
+                } else if (auto now = store_.get_password_hash(user_id);
+                           now && !now->empty() && verify_password(login_req.password, *now)) {
+                    // Lost to another login's upgrade of the same password,
+                    // not to a password change: still this password.
+                    verified_hash = *now;
+                }
             } catch (const std::exception& e) {
                 get_logger()->warn("Password hash upgrade failed for {}: {}", user_id, e.what());
             }
@@ -479,6 +496,23 @@ void AuthHandler::handle_login(const httplib::Request& req, httplib::Response& r
         if (login_req.refresh_token) refresh_token = generate_access_token();
         store_.store_access_token(access_token, user_id, device_id, token_lifetime_ms(),
                                   refresh_token);
+
+        // Checked again AFTER storing, as handle_refresh does. The checks
+        // above ran before a slow PBKDF2 and the write; a password change,
+        // ban or deactivation in that window revokes the sessions that exist
+        // when it runs, which did not yet include this one. Each of those
+        // changes the hash or sets its flag before purging, so whichever
+        // order the two interleave in, one side removes the new session.
+        const auto current = store_.get_password_hash(user_id);
+        if (!current || *current != verified_hash || store_.is_server_banned(user_id)) {
+            store_.delete_access_token(access_token);
+            get_logger()->info("Login for {} raced a credential change; session dropped",
+                               user_id);
+            res.status = 403;
+            res.set_content(MatrixError::forbidden("Invalid username or password")
+                                .to_json().dump(), "application/json");
+            return;
+        }
 
         LoginResponse login_resp{
             .user_id = user_id,
