@@ -29,6 +29,8 @@ add_executable(server_tests
     test_sync_fanout.cpp
     # Indexed edit/reaction lookups and the v32 backfill (audit R-7/8).
     test_store_indexes.cpp
+    # Storage / sync review fixes, December 2026.
+    test_store_sync_fixes.cpp
     test_call_privacy.cpp
     test_permissions.cpp
     test_media.cpp
