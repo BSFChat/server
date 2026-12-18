@@ -6,8 +6,8 @@
 #     bsfchat/server
 #
 # Two stages: the builder carries cmake, g++ and the whole FetchContent
-# dependency tree (~1 GB); the runtime carries the binary and three
-# shared libraries. Nothing from the builder is reachable at runtime, so
+# dependency tree (~1 GB); the runtime carries the binary and four
+# shared libraries (zlib is for gzip responses; see cmake/Dependencies.cmake). Nothing from the builder is reachable at runtime, so
 # a compiler is not sitting on an internet-facing host.
 
 # ---------------------------------------------------------------------------
@@ -22,7 +22,7 @@
 FROM ubuntu:24.04@sha256:69cecf4bbf72d2d44a9eef1b71fb98c7fb973d78af11399deccef19beb008ad9 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake ninja-build g++ git python3 ca-certificates libssl-dev libsqlite3-dev \
+    cmake ninja-build g++ git python3 ca-certificates libssl-dev libsqlite3-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # CI passes the pushed tag through so the binary reports the version of
@@ -66,7 +66,7 @@ LABEL org.opencontainers.image.revision=${BSFCHAT_SERVER_REVISION}
 # a bash /dev/tcp probe only proves something accepted a TCP connection,
 # which a wedged server with a full worker pool still does.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3t64 libsqlite3-0 ca-certificates curl \
+    libssl3t64 libsqlite3-0 zlib1g ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root runtime. Fixed uid/gid rather than whatever adduser picks,
