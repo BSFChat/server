@@ -209,6 +209,10 @@ Config Config::load(const std::string& path) {
                 sl.voice_state_limit = v->value_or(sl.voice_state_limit);
             if (auto v = limits_tbl->get("typing_limit"))
                 sl.typing_limit = v->value_or(sl.typing_limit);
+            if (auto v = limits_tbl->get("membership_limit"))
+                sl.membership_limit = v->value_or(sl.membership_limit);
+            if (auto v = limits_tbl->get("presence_limit"))
+                sl.presence_limit = v->value_or(sl.presence_limit);
             if (auto v = limits_tbl->get("window_seconds"))
                 sl.window_seconds = v->value_or(sl.window_seconds);
             // Sizes, not rates. Read as int64 and clamped in validate(): toml++

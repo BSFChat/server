@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/KeyedMutex.h"
 #include "core/SendLimiter.h"
 
 #include <httplib.h>
@@ -152,6 +153,10 @@ private:
     // test had to move — see SendLimiter::Bucket::kRoomCreate for why this
     // handler needed one at all when the rest of it had gone without.
     SendLimiter limits_;
+    // One DM per pair (review 2026-12): held from find_direct_room until the
+    // new room and both memberships exist, keyed by the sorted pair, so two
+    // concurrent creates for the same pair cannot both miss and both create.
+    KeyedMutex dm_create_locks_;
 };
 
 } // namespace bsfchat

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/SendLimiter.h"
+
 #include <httplib.h>
 
 #include <chrono>
@@ -31,7 +33,7 @@ struct Config;
 class PresenceHandler {
 public:
     PresenceHandler(SqliteStore& store, SyncEngine& sync_engine,
-                    const Config& config);
+                    const Config& config, LimiterClock clock = limiter_steady_now_ms);
 
     void handle_put_presence(const httplib::Request& req,
                               httplib::Response& res);
@@ -105,6 +107,7 @@ private:
     SqliteStore& store_;
     SyncEngine& sync_engine_;
     const Config& config_;
+    SendLimiter limits_;  // Bucket::kPresence, per account
 };
 
 } // namespace bsfchat

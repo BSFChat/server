@@ -153,6 +153,10 @@ const char* direct_room_shape_refusal(const CreateRoomRequest& req, const json& 
     return nullptr;
 }
 
+// createRoom body key, echoed in the response: make the channel private in the
+// same request (review 2026-12). See handle_create_room.
+constexpr std::string_view kPrivateChannelKey = "bsfchat.private";
+
 // Every field POST /createRoom reads, type-checked BEFORE anything is written
 // (audit 2026-11-15, R-4).
 //
@@ -190,6 +194,9 @@ const char* create_room_body_refusal(const json& body) {
     // parent id too and is refused rather than skipped.
     if (wrong("parent_id", is_string, false)) return "parent_id must be a room id string";
     if (wrong("is_direct", is_bool, true)) return "is_direct must be a boolean";
+    if (wrong(kPrivateChannelKey.data(), is_bool, false)) {
+        return "bsfchat.private must be a boolean";
+    }
     for (const char* key : {"is_category", "voice"}) {
         if (wrong(key, is_bool, false)) return "A boolean field has the wrong type";
     }
@@ -320,6 +327,15 @@ bool was_removed_by_moderator(SqliteStore& store, const std::string& room_id,
     if (!ev->content.data.is_object()) return false;
     if (json_string_or(ev->content.data, "membership") != membership::kLeave) return false;
     return ev->content.data.contains(std::string(kRemovedByKey));
+}
+
+// True when both the membership row and the m.room.member state event say
+// `user_id` is joined, i.e. a join would change nothing a client can see.
+bool already_joined(SqliteStore& store, const std::string& room_id, const std::string& user_id) {
+    if (store.get_membership(room_id, user_id) != membership::kJoin) return false;
+    auto ev = store.get_state_event(room_id, std::string(event_type::kRoomMember), user_id);
+    return ev && ev->content.data.is_object() &&
+           json_string_or(ev->content.data, "membership") == membership::kJoin;
 }
 
 // ONE wording for every way an invited id can fail to name an account: a
@@ -1106,7 +1122,11 @@ void RoomHandler::handle_create_room(const httplib::Request& req, httplib::Respo
         }
     }
 
+    std::optional<KeyedMutex::Guard> dm_guard;
     if (is_direct && room_req.invite.size() == 1 && room_req.invite.front() != *user_id) {
+        const auto& peer = room_req.invite.front();
+        dm_guard.emplace(dm_create_locks_, std::min(*user_id, peer) + '\n' +
+                                               std::max(*user_id, peer));
         if (auto existing = store_.find_direct_room(*user_id, room_req.invite.front())) {
             CreateRoomResponse existing_resp;
             existing_resp.room_id = *existing;
@@ -1136,12 +1156,58 @@ void RoomHandler::handle_create_room(const httplib::Request& req, httplib::Respo
         if (parent_id->empty()) parent_id.reset();
     }
 
+    // A private channel, made in this request ("bsfchat.private": true).
+    //
+    // A client used to create the channel and then PUT the @everyone deny as
+    // a second request. Between the two the channel was public — every member
+    // was auto-joined and synced it — and if the second request failed it
+    // stayed public. The server now writes the overrides before anyone but
+    // the creator is in the room, and says so in the reply; a client that does
+    // not see the key in the reply is talking to an older server and still
+    // applies the override itself.
+    //
+    // Needs MANAGE_CHANNELS only (checked above for every non-direct room),
+    // not MANAGE_ROLES: the overrides only take visibility away from everybody
+    // else and give the creator what they had a moment ago, so they hand out
+    // nothing the containment rule for override writes exists to stop.
+    //
+    // Not for a DM (compute() ignores overrides there, so it would be a lie)
+    // or a category (a category with a VIEW_CHANNEL deny is refused by the
+    // state route for the reasons given there).
+    const bool make_private = body.value(std::string(kPrivateChannelKey), false);
+    if (make_private && (is_direct || body.value("is_category", false))) {
+        res.status = 400;
+        res.set_content(MatrixError::invalid_param(
+            "Only a channel can be created private").to_json().dump(), "application/json");
+        return;
+    }
+
     auto room_id = generate_room_id(config_.server_name);
     store_.create_room(room_id, *user_id, is_direct);
 
     // Emit initial state events
     emit_state_event(room_id, *user_id, std::string(event_type::kRoomCreate), "",
                      json{{"creator", *user_id}, {"room_version", "10"}});
+
+    // Before the creator's join and long before the invite loop and the
+    // auto-join at the end, so no member can sync this room without them.
+    if (make_private) {
+        const auto write_override = [&](const std::string& target, permission::Flags allow,
+                                        permission::Flags deny) {
+            ChannelPermissionOverride ov;
+            ov.allow = allow;
+            ov.deny = deny;
+            json content;
+            to_json(content, ov);
+            emit_state_event(room_id, *user_id, std::string(event_type::kChannelPermissions),
+                             target, content);
+            audit_channel_override_change(store_, *user_id, room_id, target, std::nullopt,
+                                          content.dump());
+        };
+        write_override("role:" + std::string(permission::role_id::kEveryone), 0,
+                       permission::kViewChannel);
+        write_override("user:" + *user_id, permission::kViewChannel, 0);
+    }
 
     // Creator joins — include their current display name + avatar so
     // clients don't need a separate profile fetch for the first sender.
@@ -1293,6 +1359,7 @@ void RoomHandler::handle_create_room(const httplib::Request& req, httplib::Respo
     CreateRoomResponse room_resp{.room_id = room_id};
     json resp;
     to_json(resp, room_resp);
+    if (make_private) resp[std::string(kPrivateChannelKey)] = true;
     res.set_content(resp.dump(), "application/json");
 
     get_logger()->info("Room created: {} by {}", room_id, *user_id);
@@ -1395,11 +1462,33 @@ void RoomHandler::handle_join(const httplib::Request& req, httplib::Response& re
         }
     }
 
-    store_.set_membership(room_id, *user_id, std::string(membership::kJoin));
+    // Already in: answer as a join without writing (review 2026-12). Each call
+    // used to store another m.room.member event that every member downloads,
+    // so a loop on this endpoint was an unmetered fan-out. Both the row and
+    // the member event have to say join; if they disagree the join below
+    // repairs them.
+    if (!already_joined(store_, room_id, *user_id)) {
+        if (const auto wait = limits_.acquire(SendLimiter::Bucket::kMembership, *user_id)) {
+            return send_rate_limited(res, wait,
+                                     SendLimiter::message_for(SendLimiter::Bucket::kMembership));
+        }
 
-    auto join_content = member_event_content(store_, *user_id, std::string(membership::kJoin));
-    emit_state_event(room_id, *user_id, std::string(event_type::kRoomMember), *user_id,
-                     join_content);
+        // Everything already in the room counts as read for a newcomer, as for
+        // an auto-join (AutoJoin.cpp); with no marker its whole history was
+        // unread. Not for a member whose row already says join (a repair):
+        // that would mark their unread read.
+        const bool was_joined =
+            store_.get_membership(room_id, *user_id) == std::string(membership::kJoin);
+        const int64_t mark_pos = store_.get_room_max_stream_position(room_id);
+
+        store_.set_membership(room_id, *user_id, std::string(membership::kJoin));
+
+        auto join_content =
+            member_event_content(store_, *user_id, std::string(membership::kJoin));
+        emit_state_event(room_id, *user_id, std::string(event_type::kRoomMember), *user_id,
+                         join_content);
+        if (!was_joined) store_.set_read_marker(*user_id, room_id, mark_pos);
+    }
 
     // A 200 that says what it does NOT mean.
     //
@@ -1504,14 +1593,24 @@ void RoomHandler::handle_delete_room(const httplib::Request& req, httplib::Respo
     // overrides on a direct room so the two agree today, which is exactly the
     // kind of coincidence findings F1 and F2 are about: this must not become
     // reachable from a per-channel grant if that ever changes.
+    //
+    // WHAT "REAL" MEANS (review 2026-12). This used to be "exactly two joined
+    // right now", so the moment one side left, the conversation the other
+    // still has became deletable from outside. The shape is now judged by who
+    // was EVER in it: every membership row, whatever its state, since a leave,
+    // a kick or a ban changes a row and never removes it. A real DM has at most
+    // two; a manufactured one force-joined more. One that nobody is joined to
+    // any more is nobody's conversation and may be cleaned up.
     if (store_.is_direct_room(room_id) && !store_.is_room_member(room_id, *user_id)) {
         size_t joined = 0;
+        size_t ever = 0;
         for (const auto& [uid, state] : store_.get_room_members(room_id)) {
             (void)uid;
+            ++ever;
             if (state == membership::kJoin) ++joined;
         }
         PermissionsEngine dm_perms(store_, config_);
-        const bool is_a_real_dm = (joined == 2);
+        const bool is_a_real_dm = ever <= 2 && joined > 0;
         if (is_a_real_dm ||
             !dm_perms.can(*user_id, kServerScope, permission::kManageChannels)) {
             res.status = 403;
@@ -1521,10 +1620,10 @@ void RoomHandler::handle_delete_room(const httplib::Request& req, httplib::Respo
             return;
         }
         get_logger()->warn(
-            "Direct room {} removed by {}, who is not a participant: it has {} joined "
-            "members rather than two, so it is not a direct message. Rooms in this state "
-            "predate the is_direct check on POST /createRoom (audit F3).",
-            room_id, *user_id, joined);
+            "Direct room {} removed by {}, who is not a participant: it has had {} "
+            "members and has {} joined, so it is not a live direct message. Rooms with more "
+            "than two predate the is_direct check on POST /createRoom (audit F3).",
+            room_id, *user_id, ever, joined);
     }
 
     PermissionsEngine perms(store_, config_);
@@ -2798,6 +2897,19 @@ void RoomHandler::handle_set_state(const httplib::Request& req, httplib::Respons
             return;
         }
 
+        // Restating the membership you already have changes nothing: answer
+        // with the current event instead of storing another (review 2026-12).
+        if (requested == membership::kJoin && already_joined(store_, room_id, *user_id)) {
+            auto current = store_.get_state_event(room_id, evt_type, state_key);
+            res.set_content(json{{"event_id", current ? current->event_id : std::string()}}.dump(),
+                            "application/json");
+            return;
+        }
+        if (const auto wait = limits_.acquire(SendLimiter::Bucket::kMembership, *user_id)) {
+            return send_rate_limited(res, wait,
+                                     SendLimiter::message_for(SendLimiter::Bucket::kMembership));
+        }
+
         store_.set_membership(room_id, *user_id, requested);
 
         // Profile fields come from the server's own records, never from the
@@ -3006,6 +3118,16 @@ void RoomHandler::handle_set_state(const httplib::Request& req, httplib::Respons
         // hands to a trusted non-admin into full ADMINISTRATOR. Rewriting
         // bsfchat.server.roles to put ADMINISTRATOR on @everyone was the same
         // trick from the other side. Administrators are exempt, as everywhere.
+        //
+        // Checked against a snapshot and written with a compare-and-swap on it
+        // (review 2026-12), as RoleHandler does: the document is read here,
+        // the verdict comes from an engine built AFTER that read, and the
+        // write only lands if the stored document is still the one read. A
+        // concurrent role edit between the check and the write would otherwise
+        // be overwritten by a document validated against something else.
+        const SqliteStore::ExpectedServerState expected =
+            store_.get_server_state(evt_type, state_key);
+        PermissionsEngine fresh(store_, config_);
         PermissionsEngine::RoleChangeVerdict verdict;
         if (evt_type == std::string(event_type::kMemberRoles)) {
             if (state_key.empty()) {
@@ -3023,7 +3145,7 @@ void RoomHandler::handle_set_state(const httplib::Request& req, httplib::Respons
                                     .to_json().dump(), "application/json");
                 return;
             }
-            verdict = perms.may_assign_roles(*user_id, state_key, assignment.role_ids);
+            verdict = fresh.may_assign_roles(*user_id, state_key, assignment.role_ids);
         } else {
             // Shape first: protocol's from_json reads `permissions: -1` as all
             // ones (audit 2026-11-15 P-1), and this content is stored as sent.
@@ -3042,7 +3164,7 @@ void RoomHandler::handle_set_state(const httplib::Request& req, httplib::Respons
                                     .to_json().dump(), "application/json");
                 return;
             }
-            verdict = perms.may_edit_role_definitions(*user_id, definitions.roles);
+            verdict = fresh.may_edit_role_definitions(*user_id, definitions.roles);
         }
         if (!verdict.allowed) {
             res.status = 403;
@@ -3058,8 +3180,14 @@ void RoomHandler::handle_set_state(const httplib::Request& req, httplib::Respons
         const auto roles_before = evt_type == event_type::kServerRoles
                                       ? store_.get_server_roles()
                                       : std::vector<ServerRole>{};
-        write_server_scoped_state(store_, config_, evt_type, state_key, content.dump(),
-                                  room_id, *user_id);
+        if (!write_server_scoped_state(store_, config_, evt_type, state_key, content.dump(),
+                                       room_id, *user_id, &expected)) {
+            res.status = 409;
+            res.set_content(MatrixError::unknown(
+                "The roles changed while this edit was being checked; reload and try "
+                "again").to_json().dump(), "application/json");
+            return;
+        }
         sync_engine_.notify_new_event();
         // Whoever this took VIEW_CHANNEL from leaves the calls they can no
         // longer see (audit 2-2026-11-18 V2-7) — for a definitions write,

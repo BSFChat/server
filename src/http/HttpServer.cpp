@@ -101,11 +101,21 @@ void HttpServer::start() {
     bind();
     log->info("Starting HTTP server on {}:{} ({} worker threads, growing to {} on demand)",
               bind_address_, port_, workers_, max_workers_);
+    // stop() before this point finds nothing running to stop. httplib calls this
+    // once it counts as running, so whichever side comes second sees the other.
+    server_.set_start_handler([this] {
+        if (stop_requested_.load()) stop();
+    });
+    if (stop_requested_.load()) return;
     server_.listen_after_bind();
 }
 
 void HttpServer::stop() {
-    if (server_.is_running()) {
+    stop_requested_ = true;
+    // Once only: httplib asserts on a second stop() while still winding down.
+    std::lock_guard lock(stop_mutex_);
+    if (!stopped_ && server_.is_running()) {
+        stopped_ = true;
         server_.stop();
     }
 }

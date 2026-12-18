@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -88,6 +89,9 @@ private:
         uint64_t generation = 0;
     };
     std::unordered_map<std::string, FullPresence> last_full_presence_;
+    // Per device (account + '\x1f' + device key): the rooms its last
+    // response said somebody was typing in. Under restate_mutex_.
+    std::unordered_map<std::string, std::set<std::string>> typing_sent_;
 
     SqliteStore& store_;
     SyncEngine& sync_engine_;

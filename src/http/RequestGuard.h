@@ -64,6 +64,20 @@ struct RequestRefusal {
 [[nodiscard]] std::optional<RequestRefusal> refuse_before_body(const httplib::Request& req,
                                                                const Config& config);
 
+// ── Path length (review 2026-12, with the link-scan crash) ───────────────
+//
+// httplib matches every route pattern with std::regex, and libstdc++'s regex
+// executor recurses once per character it matches. httplib's own ceiling on
+// the request target is 8192 bytes, and a path that long against a pattern
+// like /join/(.+) overflowed a worker thread's stack: one unauthenticated
+// request took the whole server down. Installed in the PRE-ROUTING handler,
+// which runs before any pattern is tried. No real path comes near the cap
+// (identifiers and event types are a few hundred bytes at most).
+inline constexpr std::size_t kMaxRequestPathBytes = 2048;
+
+// 414 when req.path is longer than kMaxRequestPathBytes; nullopt otherwise.
+[[nodiscard]] std::optional<RequestRefusal> refuse_long_path(const httplib::Request& req);
+
 // ── CORS (finding S8) ─────────────────────────────────────────────────────
 //
 // Every non-media response used to carry `Access-Control-Allow-Origin: *`.

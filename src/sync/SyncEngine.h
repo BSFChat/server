@@ -53,6 +53,11 @@ struct SyncResult {
     // -1 (restate every peer) for an initial sync, an idle timeout reply and
     // a timeout=0 poll. See PresenceHandler::live_for_sync().
     int64_t presence_since = -1;
+    // What this response leaves the device able to see, and the position its
+    // next_batch names. Recorded by the engine only when the response is
+    // actually handed back (SyncEngine::record_shown); not for callers.
+    std::shared_ptr<const std::unordered_map<std::string, int>> shown_views;
+    int64_t shown_pos = -1;
 };
 
 // Writes `leave` into a serialised /sync response as
@@ -106,6 +111,9 @@ public:
     // that becomes visible is restated to EVERY device rather than only the
     // first one to poll; empty means "the account", which is what tests and
     // single-device callers get.
+    //
+    // After shutdown() nothing parks: a waiting poll returns at once with
+    // whatever it has.
     SyncResponse handle_sync(const std::string& user_id,
                               const std::string& since_token,
                               int timeout_ms,
@@ -117,6 +125,12 @@ public:
                                 const std::string& since_token,
                                 int timeout_ms,
                                 const std::string& device_key = {});
+
+    // Releases every parked poll and stops new ones from parking. Called by
+    // Server::stop(): httplib joins its workers on the way out, so a poll left
+    // waiting held the whole shutdown for up to its timeout — past a
+    // container's stop grace, which ends in SIGKILL.
+    void shutdown();
 
     // Whether `since_token` is a token this engine would resume `user_id`
     // from: an opaque token it minted for that account, or the legacy
@@ -189,6 +203,12 @@ private:
     // said, not against a later one it never received. A position with no
     // record (a restart, an evicted entry, a legacy token) diffs against
     // nothing: the pre-fix behaviour, never a spurious dump.
+    //
+    // Recorded only for a response that is DELIVERED. A parked poll re-scans
+    // once per wake and throws the result away; recording those filled the
+    // few positions kept per device with answers no client ever saw and
+    // evicted the one the poll's own `since` is diffed against, so a grant
+    // landing later in the wait was never restated.
     ShownViews current_views(const std::string& user_id, PermissionsEngine& perms);
     ShownViews shown_at(const std::string& shown_key, int64_t pos);
     void record_shown(const std::string& shown_key, int64_t pos, ShownViews views);
@@ -235,6 +255,8 @@ private:
     // wait_mutex_ — the same rule as the two counters above.
     std::unordered_map<std::string, uint64_t> user_ephemeral_seq_;
     uint64_t user_ephemeral_clock_ = 0;
+    // Set by shutdown(), under wait_mutex_.
+    bool shutting_down_ = false;
     // Caller must hold wait_mutex_. 0 for an account never notified.
     uint64_t user_ephemeral_seq_locked(const std::string& user_id) const;
     ViewCache view_cache_;

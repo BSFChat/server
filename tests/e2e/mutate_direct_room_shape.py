@@ -142,7 +142,7 @@ PAIR_PREDICATE = """          AND (SELECT COUNT(*) FROM room_members m
                WHERE m.room_id = r.room_id AND m.membership = 'join') = 2
 """
 
-SHAPE_SCOPED_DELETE = """        const bool is_a_real_dm = (joined == 2);
+SHAPE_SCOPED_DELETE = """        const bool is_a_real_dm = ever <= 2 && joined > 0;
         if (is_a_real_dm ||
             !dm_perms.can(*user_id, kServerScope, permission::kManageChannels)) {"""
 

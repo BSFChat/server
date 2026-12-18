@@ -47,6 +47,11 @@ size_t MediaReaper::sweep_once(int64_t now_ms) {
     int64_t bytes = 0;
 
     for (const auto& meta : orphans) {
+        {
+            // stop() waits for this pass, and an S3 delete can take a minute.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) break;
+        }
         if (dry_run) {
             // The whole point of dry run is that this line is greppable
             // against a real corpus before anything is armed. Uploader and

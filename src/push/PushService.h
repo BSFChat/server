@@ -140,6 +140,9 @@ private:
 
     std::thread worker_;
     std::atomic<bool> running_{false};
+    // Set by stop(), so a batch in progress is cut short. Separate from
+    // running_, which is also false when tests call drain_once() directly.
+    std::atomic<bool> stopping_{false};
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;
     // Bumped by evaluate_message() so the worker picks up new work immediately

@@ -26,9 +26,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
-#include <regex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bsfchat {
@@ -42,12 +43,49 @@ int64_t now_ms() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// The KeyedMutex key for one transaction: its namespace and every part of its
+// store key, length-prefixed so no two different keys can join to one string.
+std::string transaction_lock_key(std::string_view ns, std::initializer_list<std::string> parts) {
+    std::string key(ns);
+    for (const auto& p : parts) {
+        key += '\0';
+        key += std::to_string(p.size());
+        key += ':';
+        key += p;
+    }
+    return key;
+}
+
 // Very permissive URL detector used for the EMBED_LINKS gate. Matches any
 // http(s) URL token; we intentionally don't try to parse Markdown or HTML
 // — a single URL anywhere in the body triggers the check.
+//
+// Written by hand, and it must stay that way: this was
+// std::regex_search(body, R"(https?://[^\s<>"']+)"), and libstdc++ matches by
+// recursing once per character. One message whose formatted_body was a single
+// long "URL" overflowed the worker's stack and took the whole server down.
+// Never run std::regex over text a user sent.
 bool body_contains_url(const std::string& body) {
-    static const std::regex re(R"(https?://[^\s<>"']+)", std::regex::icase);
-    return std::regex_search(body, re);
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    const auto ends_url = [](char c) {
+        return c == ' ' || (c >= '\t' && c <= '\r') || c == '<' || c == '>' || c == '"' ||
+               c == '\'';
+    };
+    for (size_t colon = body.find("://"); colon != std::string::npos;
+         colon = body.find("://", colon + 1)) {
+        if (colon + 3 >= body.size() || ends_url(body[colon + 3])) continue;
+        const auto scheme_ends_here = [&](std::string_view scheme) {
+            if (colon < scheme.size()) return false;
+            for (size_t i = 0; i < scheme.size(); ++i) {
+                if (lower(body[colon - scheme.size() + i]) != scheme[i]) return false;
+            }
+            return true;
+        };
+        if (scheme_ends_here("http") || scheme_ends_here("https")) return true;
+    }
+    return false;
 }
 
 // Every field of an m.room.message whose text a client will put in front of a
@@ -514,8 +552,16 @@ void EventHandler::handle_send_event(const httplib::Request& req, httplib::Respo
     // Transaction-id idempotency. txnId was parsed out of the path and then
     // never used, so any client retry — a flaky connection, a resend after a
     // timeout — silently duplicated the message.
+    //
+    // The lookup and the record at the end of this handler are two separate
+    // store calls, so the per-transaction guard spans both: a retry sent while
+    // the original is still being processed used to miss the record and store
+    // the message twice (review 2026-12).
     const SqliteStore::TransactionKey txn_key{*user_id, device_id, room_id, txn_id};
+    std::optional<KeyedMutex::Guard> txn_guard;
     if (!txn_id.empty()) {
+        txn_guard.emplace(txn_locks_, transaction_lock_key("send", {*user_id, device_id,
+                                                                    room_id, txn_id}));
         if (auto existing = store_.get_transaction_event(txn_key)) {
             res.set_content(json{{"event_id", *existing}}.dump(), "application/json");
             return;
@@ -1278,7 +1324,11 @@ void EventHandler::handle_redact(const httplib::Request& req, httplib::Response&
     // empty path segments, so a trailing slash fails the route outright — which
     // is what makes "every redaction is recorded" true rather than hopeful.
     const SqliteStore::RedactionKey txn_key{*user_id, device_id, room_id, target_event_id, txn_id};
+    std::optional<KeyedMutex::Guard> txn_guard;  // as in handle_send_event
     if (!txn_id.empty()) {
+        txn_guard.emplace(txn_locks_,
+                          transaction_lock_key("redact", {*user_id, device_id, room_id,
+                                                          target_event_id, txn_id}));
         if (auto existing = store_.get_redaction_transaction_event(txn_key)) {
             res.set_content(json{{"event_id", *existing}}.dump(), "application/json");
             return;

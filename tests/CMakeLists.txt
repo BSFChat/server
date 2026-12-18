@@ -29,6 +29,8 @@ add_executable(server_tests
     test_sync_fanout.cpp
     # Indexed edit/reaction lookups and the v32 backfill (audit R-7/8).
     test_store_indexes.cpp
+    # Storage / sync review fixes, December 2026.
+    test_store_sync_fixes.cpp
     test_call_privacy.cpp
     test_permissions.cpp
     test_media.cpp
@@ -86,6 +88,9 @@ add_executable(server_tests
     # Audit 3 (2026-11-19): stored-state shapes, self-assignable roles and the
     # functional-pass server findings.
     test_audit3_server.cpp
+    # Review of December 2026: URL scan crash, races, unmetered fan-out routes,
+    # private channels made in one request.
+    test_review_2026_12.cpp
 )
 
 target_include_directories(server_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)

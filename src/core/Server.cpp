@@ -110,6 +110,11 @@ void Server::register_routes() {
     svr.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         apply_cors_headers(req, res, config_.cors_allowed_origins);
         clear_request_body_mark();
+        if (auto refusal = refuse_long_path(req)) {
+            res.status = refusal->status;
+            res.set_content(refusal->error.to_json().dump(), "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        }
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
@@ -605,18 +610,31 @@ void Server::start() {
     backfill_auto_join(*store_, *sync_engine_, config_);
     bootstrap_roles(*store_, *sync_engine_, config_);
 
-    voice_handler_->start_reaper();
-    media_reaper_->start();
-    push_service_->start();
+    {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (stopping_) {
+            log->info("Stop requested during startup; not serving");
+            return;
+        }
+        voice_handler_->start_reaper();
+        media_reaper_->start();
+        push_service_->start();
+    }
 
     http_server_->start();
 }
 
 void Server::stop() {
+    std::lock_guard lock(lifecycle_mutex_);
+    stopping_ = true;
+    // Requests first: no new connections, and every parked long poll answers
+    // now. The joins below can each take a while, and this way they overlap
+    // with the workers finishing.
+    if (http_server_) http_server_->stop();
+    if (sync_engine_) sync_engine_->shutdown();
     if (voice_handler_) voice_handler_->stop_reaper();
     if (media_reaper_) media_reaper_->stop();
     if (push_service_) push_service_->stop();
-    if (http_server_) http_server_->stop();
 }
 
 } // namespace bsfchat

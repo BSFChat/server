@@ -744,9 +744,13 @@ TEST(ServerScopedSettings, ServerWideManageChannelsStillSetsTheScreenShareCap) {
     auto stored = f.store->get_state_event(room, std::string(event_type::kServerScreenShare), "");
     ASSERT_TRUE(stored.has_value());
     EXPECT_EQ(stored->content.data.value("max_quality", -1), 1);
-    EXPECT_FALSE(
-        f.store->get_server_state(std::string(event_type::kServerScreenShare), "").has_value())
-        << "the write moved into server_state, where nothing reads it";
+    // And it is the server's copy, whichever room it was written in, which is
+    // what every member is now sent (SqliteStore::ServerWideState). It used
+    // to be asserted ABSENT from server_state because nothing read it there.
+    auto server_wide = f.store->get_server_wide_state();
+    ASSERT_EQ(server_wide.size(), 1u);
+    EXPECT_EQ(server_wide[0].event.type, std::string(event_type::kServerScreenShare));
+    EXPECT_EQ(server_wide[0].event.content.data.value("max_quality", -1), 1);
 }
 
 // ══ 17 (extension). The auth lockout line is the one an attacker forges ═══

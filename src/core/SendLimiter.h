@@ -102,6 +102,11 @@ public:
         // PUT /rooms/{id}/typing/{userId}: ephemeral, but every write wakes
         // the room's long-polls.
         kTyping,
+        // POST join and PUT m.room.member on one's own state key (review
+        // 2026-12): each stores an m.room.member event and wakes the room.
+        kMembership,
+        // PUT /presence/{me}/status: wakes every co-member's long-poll.
+        kPresence,
     };
 
     SendLimiter(const SendLimitsConfig& config, LimiterClock clock = limiter_steady_now_ms);
@@ -130,6 +135,8 @@ private:
     RateLimiter voice_;
     RateLimiter voice_state_;
     RateLimiter typing_;
+    RateLimiter membership_;
+    RateLimiter presence_;
 };
 
 } // namespace bsfchat

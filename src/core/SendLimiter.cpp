@@ -19,7 +19,9 @@ SendLimiter::SendLimiter(const SendLimitsConfig& config, LimiterClock clock)
     , voice_(config.voice_limit, std::chrono::seconds(config.window_seconds), clock)
     , voice_state_(config.voice_state_limit, std::chrono::seconds(config.window_seconds),
                    clock)
-    , typing_(config.typing_limit, std::chrono::seconds(config.window_seconds), clock) {}
+    , typing_(config.typing_limit, std::chrono::seconds(config.window_seconds), clock)
+    , membership_(config.membership_limit, std::chrono::seconds(config.window_seconds), clock)
+    , presence_(config.presence_limit, std::chrono::seconds(config.window_seconds), clock) {}
 
 int64_t SendLimiter::acquire(Bucket bucket, const std::string& identity) {
     if (!enabled_ || identity.empty()) return 0;
@@ -34,6 +36,8 @@ int64_t SendLimiter::acquire(Bucket bucket, const std::string& identity) {
         case Bucket::kVoice:       return voice_.acquire(identity);
         case Bucket::kVoiceState:  return voice_state_.acquire(identity);
         case Bucket::kTyping:      return typing_.acquire(identity);
+        case Bucket::kMembership:  return membership_.acquire(identity);
+        case Bucket::kPresence:    return presence_.acquire(identity);
     }
     return 0;
 }
@@ -64,6 +68,10 @@ const char* SendLimiter::message_for(Bucket bucket) {
             return "Too many mute or sharing changes in a row. Try again shortly.";
         case Bucket::kTyping:
             return "Too many typing updates. Try again shortly.";
+        case Bucket::kMembership:
+            return "Too many channel joins or leaves in a row. Try again shortly.";
+        case Bucket::kPresence:
+            return "Too many status changes in a row. Try again shortly.";
     }
     return "Too many requests. Try again later.";
 }

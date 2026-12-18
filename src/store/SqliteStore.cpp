@@ -762,9 +762,31 @@ void SqliteStore::initialize() {
     // After the migrations and outside any transaction — see the function.
     vacuum_freelist_once_locked(fresh_database);
 
+    // Once: media grants stranded by redactions from before redact_event()
+    // dropped the grants of a message's edits along with its own. A redacted
+    // row names no media any more, so no grant may hang off one. One statement
+    // (atomic on its own) that walks media_refs, which is far smaller than
+    // events, with a primary-key probe per row. Marker in server_meta for the
+    // reason vacuum_freelist_once_locked gives.
+    {
+        auto done = prepare(
+            db_, "SELECT 1 FROM server_meta WHERE key = 'maintenance.redacted_media_refs_purged'");
+        if (sqlite3_step(done.get()) != SQLITE_ROW) {
+            exec("DELETE FROM media_refs WHERE EXISTS (SELECT 1 FROM events e "
+                 "WHERE e.event_id = media_refs.event_id AND e.redacted_by IS NOT NULL)");
+            const int purged = sqlite3_changes(db_);
+            if (purged > 0) {
+                get_logger()->info("Dropped {} media grant(s) left on redacted events", purged);
+            }
+            exec("INSERT OR REPLACE INTO server_meta (key, value) "
+                 "VALUES ('maintenance.redacted_media_refs_purged', '1')");
+        }
+    }
+
     // Sessions that lapsed while the server was down, or were abandoned long
     // before this build existed (audit S3). See reap_expired_tokens_locked.
     reap_expired_tokens_locked(audit_now_ms(), /*force=*/true);
+    prune_transactions_locked(audit_now_ms(), /*force=*/true);
 
     // Load the monotonic stream counter, never letting it go backwards past
     // what the events table already contains (covers a database last written
@@ -859,6 +881,19 @@ void SqliteStore::update_password_hash(const std::string& user_id, const std::st
     sqlite3_bind_text(stmt.get(), 1, password_hash.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
+}
+
+bool SqliteStore::replace_password_hash_if(const std::string& user_id,
+                                           const std::string& expected,
+                                           const std::string& password_hash) {
+    std::lock_guard lock(mutex_);
+    auto stmt = prepare(db_,
+        "UPDATE users SET password_hash = ? WHERE user_id = ? AND password_hash = ? "
+        "AND deactivated_at IS NULL");
+    sqlite3_bind_text(stmt.get(), 1, password_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 3, expected.c_str(), -1, SQLITE_TRANSIENT);
+    return sqlite3_step(stmt.get()) == SQLITE_DONE && sqlite3_changes(db_) > 0;
 }
 
 std::optional<std::string> SqliteStore::get_password_hash(const std::string& user_id) {
@@ -2680,7 +2715,36 @@ int64_t SqliteStore::insert_event(const std::string& event_id, const std::string
             }
         }
 
+        // Server name/icon or screen-share caps: this write is now the
+        // server's copy, whichever room it was written into.
+        std::optional<ServerWideState> server_wide;
+        if (state_key && state_key->empty() && is_server_wide_state_type(event_type)) {
+            ServerWideState s;
+            s.event.event_id = event_id;
+            s.event.room_id = room_id;
+            s.event.sender = sender;
+            s.event.type = event_type;
+            s.event.state_key = std::string();
+            s.event.origin_server_ts = origin_server_ts;
+            auto content = nlohmann::json::parse(content_json, nullptr, false);
+            s.event.content.data =
+                content.is_discarded() ? nlohmann::json::object() : std::move(content);
+            s.stream_position = stream_pos;
+            record_server_wide_locked(s);
+            server_wide = std::move(s);
+        }
+
         exec("COMMIT");
+        if (server_wide && server_wide_loaded_) {
+            auto it = std::find_if(server_wide_.begin(), server_wide_.end(), [&](const auto& s) {
+                return s.event.type == server_wide->event.type;
+            });
+            if (it != server_wide_.end()) {
+                *it = std::move(*server_wide);
+            } else {
+                server_wide_.push_back(std::move(*server_wide));
+            }
+        }
         // Room state can bear on visibility (overrides, room type,
         // membership); a plain message, voice/call state or a topic cannot.
         // See visibility_generation() and state_type_affects_visibility().
@@ -2857,12 +2921,16 @@ std::vector<RoomEvent> SqliteStore::get_state_events(const std::string& room_id)
     //
     // See store/CallSignalling.h for what the rule is and why.
     auto stmt = rd.prepare(
+        // `latest CROSS JOIN events`: SQLite keeps the left table outermost, so
+        // each (type, key) is one probe of the stream_position index. As an
+        // INNER JOIN the planner drove from `events` and walked every event
+        // in the room, messages and all (30-65 ms per 100k).
         "SELECT e.event_id, e.room_id, e.sender, e.event_type, e.state_key, e.content, e.origin_server_ts "
-        "FROM events e "
-        "INNER JOIN (SELECT event_type, state_key, MAX(stream_position) as max_pos "
+        "FROM (SELECT event_type, state_key, MAX(stream_position) as max_pos "
         "            FROM events WHERE room_id = ? AND state_key IS NOT NULL "
         "                          AND signal_to IS NULL "
         "            GROUP BY event_type, state_key) latest "
+        "CROSS JOIN events e "
         "ON e.event_type = latest.event_type AND e.state_key = latest.state_key AND e.stream_position = latest.max_pos "
         "WHERE e.room_id = ? AND e.signal_to IS NULL");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -3125,6 +3193,7 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
                 "       edited_by = NULL, redacted_by = ? "
                 " WHERE event_id = ? AND redacted_by IS NULL");
             auto drop_mentions = prepare(db_, "DELETE FROM event_mentions WHERE event_id = ?");
+            auto drop_media = prepare(db_, "DELETE FROM media_refs WHERE event_id = ?");
             for (size_t i = 1; i < family.size(); ++i) {
                 sqlite3_reset(strip.get());
                 sqlite3_bind_text(strip.get(), 1, redacted_by.c_str(), -1, SQLITE_TRANSIENT);
@@ -3137,6 +3206,13 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
                 sqlite3_reset(drop_mentions.get());
                 sqlite3_bind_text(drop_mentions.get(), 1, family[i].c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_step(drop_mentions.get());
+
+                // An edit that attached or kept an image has its own media
+                // grant; the stripped edit no longer names the object, so the
+                // grant goes with it, as the target's does below.
+                sqlite3_reset(drop_media.get());
+                sqlite3_bind_text(drop_media.get(), 1, family[i].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(drop_media.get());
 
                 // A replacement is not indexed as itself, so this is a no-op
                 // today. It goes through the one choke point anyway: if that
@@ -3201,6 +3277,26 @@ bool SqliteStore::redact_event(const std::string& event_id, const std::string& r
     return true; // the row exists; already-redacted counts as success
 }
 
+void SqliteStore::prune_transactions_locked(int64_t now, bool force) {
+    // These records only absorb a client's retry of a request that did land.
+    // Nothing else reads them, and they were never deleted: one row per
+    // message and per redaction for the life of the server. A month is far
+    // past any retry a client makes, its outbox included.
+    constexpr int64_t kIntervalMs = 60LL * 60 * 1000;
+    if (!force && now - last_txn_prune_ms_ < kIntervalMs) return;
+    last_txn_prune_ms_ = now;
+    const int64_t cutoff = now - kTransactionRetentionMs;
+    int pruned = 0;
+    for (const char* sql : {"DELETE FROM event_transactions WHERE created_at < ?",
+                            "DELETE FROM redaction_transactions WHERE created_at < ?"}) {
+        auto del = prepare(db_, sql);
+        sqlite3_bind_int64(del.get(), 1, cutoff);
+        sqlite3_step(del.get());
+        pruned += sqlite3_changes(db_);
+    }
+    if (pruned > 0) get_logger()->info("Pruned {} old transaction record(s)", pruned);
+}
+
 std::optional<std::string> SqliteStore::get_transaction_event(const TransactionKey& key) {
     std::lock_guard lock(mutex_);
     auto stmt = prepare(db_,
@@ -3227,6 +3323,7 @@ void SqliteStore::record_transaction(const TransactionKey& key, const std::strin
     sqlite3_bind_text(stmt.get(), 4, key.txn_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 5, event_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
+    prune_transactions_locked(audit_now_ms(), /*force=*/false);
 }
 
 std::optional<std::string>
@@ -3261,6 +3358,7 @@ void SqliteStore::record_redaction_transaction(const RedactionKey& key,
     sqlite3_bind_text(stmt.get(), 5, key.txn_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 6, event_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
+    prune_transactions_locked(audit_now_ms(), /*force=*/false);
 }
 
 SqliteStore::ServerStateWrite SqliteStore::set_server_state(
@@ -3321,6 +3419,147 @@ std::optional<std::string> SqliteStore::get_server_state(const std::string& even
     return std::nullopt;
 }
 
+namespace {
+const std::string kServerWideMetaPrefix = "server_wide_state.";
+} // namespace
+
+bool SqliteStore::is_server_wide_state_type(std::string_view event_type) {
+    return event_type == event_type::kServerInfo || event_type == event_type::kServerScreenShare;
+}
+
+// Caller holds mutex_ and is inside a transaction. The content goes into
+// server_state, which find_orphaned_media() scans, so an icon stays alive
+// after the room that carried it is deleted. The rest of the event, which
+// server_state has no columns for, goes into server_meta.
+void SqliteStore::record_server_wide_locked(const ServerWideState& s) {
+    auto row = prepare(db_,
+        "INSERT INTO server_state (event_type, state_key, sender, content, updated_at) "
+        "VALUES (?, '', ?, ?, ?) "
+        "ON CONFLICT(event_type, state_key) DO UPDATE SET "
+        "  sender = excluded.sender, content = excluded.content, updated_at = excluded.updated_at");
+    const std::string content = s.event.content.data.dump();
+    sqlite3_bind_text(row.get(), 1, s.event.type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(row.get(), 2, s.event.sender.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(row.get(), 3, content.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(row.get(), 4, s.event.origin_server_ts);
+    if (sqlite3_step(row.get()) != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to record server-wide state: ") +
+                                 sqlite3_errmsg(db_));
+    }
+    const std::string where = nlohmann::json{{"event_id", s.event.event_id},
+                                             {"room_id", s.event.room_id},
+                                             {"stream_position", s.stream_position},
+                                             {"origin_server_ts", s.event.origin_server_ts}}
+                                  .dump();
+    const std::string key = kServerWideMetaPrefix + s.event.type;
+    auto meta = prepare(db_,
+        "INSERT INTO server_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+    sqlite3_bind_text(meta.get(), 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(meta.get(), 2, where.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(meta.get()) != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to record server-wide state: ") +
+                                 sqlite3_errmsg(db_));
+    }
+}
+
+void SqliteStore::load_server_wide_locked() {
+    server_wide_.clear();
+    for (const std::string_view type : {event_type::kServerInfo, event_type::kServerScreenShare}) {
+        const std::string type_str(type);
+        std::optional<ServerWideState> found;
+
+        // The recorded copy.
+        {
+            auto stmt = prepare(db_,
+                "SELECT m.value, s.sender, s.content FROM server_meta m "
+                "JOIN server_state s ON s.event_type = ? AND s.state_key = '' "
+                "WHERE m.key = ?");
+            const std::string key = kServerWideMetaPrefix + type_str;
+            sqlite3_bind_text(stmt.get(), 1, type_str.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt.get(), 2, key.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                auto where = nlohmann::json::parse(column_text_or_empty(stmt.get(), 0), nullptr,
+                                                   false);
+                auto content = nlohmann::json::parse(column_text_or_empty(stmt.get(), 2),
+                                                     nullptr, false);
+                if (where.is_object() && !content.is_discarded()) {
+                    ServerWideState s;
+                    s.event.event_id = where.value("event_id", "");
+                    s.event.room_id = where.value("room_id", "");
+                    s.event.sender = column_text_or_empty(stmt.get(), 1);
+                    s.event.type = type_str;
+                    s.event.state_key = std::string();
+                    s.event.origin_server_ts = where.value("origin_server_ts", int64_t{0});
+                    s.event.content.data = std::move(content);
+                    s.stream_position = where.value("stream_position", int64_t{0});
+                    found = std::move(s);
+                }
+            }
+        }
+
+        // A database from before the copy was recorded: the newest event of
+        // the type in any room. One index probe per room
+        // (idx_events_room_type_state), not a scan of the events table.
+        if (!found) {
+            std::vector<std::string> rooms;
+            {
+                auto stmt = prepare(db_, "SELECT room_id FROM rooms");
+                while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    rooms.emplace_back(column_text_or_empty(stmt.get(), 0));
+                }
+            }
+            auto stmt = prepare(db_,
+                "SELECT event_id, room_id, sender, content, origin_server_ts, stream_position "
+                "FROM events WHERE room_id = ? AND event_type = ? AND state_key = '' "
+                "  AND signal_to IS NULL "
+                "ORDER BY stream_position DESC LIMIT 1");
+            for (const auto& room_id : rooms) {
+                sqlite3_reset(stmt.get());
+                sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt.get(), 2, type_str.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(stmt.get()) != SQLITE_ROW) continue;
+                const int64_t pos = sqlite3_column_int64(stmt.get(), 5);
+                if (found && found->stream_position >= pos) continue;
+                auto content =
+                    nlohmann::json::parse(column_text_or_empty(stmt.get(), 3), nullptr, false);
+                ServerWideState s;
+                s.event.event_id = column_text_or_empty(stmt.get(), 0);
+                s.event.room_id = column_text_or_empty(stmt.get(), 1);
+                s.event.sender = column_text_or_empty(stmt.get(), 2);
+                s.event.type = type_str;
+                s.event.state_key = std::string();
+                s.event.origin_server_ts = sqlite3_column_int64(stmt.get(), 4);
+                s.event.content.data =
+                    content.is_discarded() ? nlohmann::json::object() : std::move(content);
+                s.stream_position = pos;
+                found = std::move(s);
+            }
+            if (found) {
+                exec("BEGIN IMMEDIATE");
+                try {
+                    record_server_wide_locked(*found);
+                    exec("COMMIT");
+                } catch (...) {
+                    try {
+                        exec("ROLLBACK");
+                    } catch (...) {
+                    }
+                    throw;
+                }
+            }
+        }
+        if (found) server_wide_.push_back(std::move(*found));
+    }
+    server_wide_loaded_ = true;
+}
+
+std::vector<SqliteStore::ServerWideState> SqliteStore::get_server_wide_state() {
+    std::lock_guard lock(mutex_);
+    if (!server_wide_loaded_) load_server_wide_locked();
+    return server_wide_;
+}
+
 std::optional<std::string> SqliteStore::get_meta(const std::string& key) {
     std::lock_guard lock(mutex_);
     auto stmt = prepare(db_, "SELECT value FROM server_meta WHERE key = ?");
@@ -3373,12 +3612,13 @@ std::vector<RoomEvent> SqliteStore::get_invite_state(const std::string& room_id,
                 "' AND state_key = ?2))";
         return "SELECT e.event_id, e.room_id, e.sender, e.event_type, e.state_key, e.content, "
                "       e.origin_server_ts, e.stream_position "
-               "FROM events e "
-               "INNER JOIN (SELECT event_type, state_key, MAX(stream_position) AS max_pos "
+               // CROSS JOIN for the reason get_state_events gives.
+               "FROM (SELECT event_type, state_key, MAX(stream_position) AS max_pos "
                "            FROM events "
                "            WHERE room_id = ?1 AND state_key IS NOT NULL "
                "              AND " + want + " "
                "            GROUP BY event_type, state_key) latest "
+               "CROSS JOIN events e "
                "ON e.event_type = latest.event_type AND e.state_key = latest.state_key "
                "   AND e.stream_position = latest.max_pos "
                "WHERE e.room_id = ?1";
@@ -3848,8 +4088,13 @@ int SqliteStore::count_unread(const std::string& user_id, const std::string& roo
     // `redacted_by IS NULL` — the same bug in the other direction: a deleted
     // message kept its badge lit forever, inviting the reader to open a room to
     // find content that no longer exists.
+    //
+    // Capped at kUnreadCountCap. It runs per member per message (sync) and per
+    // pusher (PushService), and a member who has never read a busy channel
+    // made it count the channel's whole history every time; a badge shows
+    // "99+" long before the cap.
     auto stmt = rd.prepare(
-        "SELECT COUNT(*) FROM events "
+        "SELECT COUNT(*) FROM (SELECT 1 FROM events "
         "WHERE room_id = ? AND event_type = 'm.room.message' "
         "AND sender != ? "
         "AND replaces IS NULL "
@@ -3864,12 +4109,14 @@ int SqliteStore::count_unread(const std::string& user_id, const std::string& roo
         // nothing to read. Same clause in all three count queries and in
         // PushService, for the same reason.
         "AND NOT EXISTS (SELECT 1 FROM ignored_users iu "
-        "                 WHERE iu.user_id = ? AND iu.ignored_user_id = events.sender)");
+        "                 WHERE iu.user_id = ? AND iu.ignored_user_id = events.sender) "
+        "LIMIT ?)");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 3, user_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 4, room_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt.get(), 5, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 6, kUnreadCountCap);
     if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
         return sqlite3_column_int(stmt.get(), 0);
     }
@@ -4165,12 +4412,23 @@ int SqliteStore::get_channel_slowmode(const std::string& room_id) {
 int64_t SqliteStore::get_last_message_ts(const std::string& user_id, const std::string& room_id) {
     std::lock_guard lock(mutex_);
     std::string type(event_type::kRoomMessage);
+    // Newest first along idx_events_room_stream, over the room's newest
+    // kSlowmodeScanMessages messages only: MAX(origin_server_ts) over the
+    // whole room walked every event in it on each send to a slowmode channel.
+    // Past that many messages from others the sender is treated as having
+    // none in the window. Every one of those messages is itself held to the
+    // channel's slowmode (only MANAGE_MESSAGES is exempt), so getting there
+    // inside one window takes about as many active posters.
+    constexpr int kSlowmodeScanMessages = 1000;
     auto stmt = prepare(db_,
-        "SELECT MAX(origin_server_ts) FROM events "
-        "WHERE room_id = ? AND sender = ? AND event_type = ?");
+        "SELECT MAX(origin_server_ts) FROM ("
+        "  SELECT sender, origin_server_ts FROM events "
+        "  WHERE room_id = ? AND event_type = ? ORDER BY stream_position DESC LIMIT ?) "
+        "WHERE sender = ?");
     sqlite3_bind_text(stmt.get(), 1, room_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt.get(), 2, user_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt.get(), 3, type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, type.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt.get(), 3, kSlowmodeScanMessages);
+    sqlite3_bind_text(stmt.get(), 4, user_id.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) return 0;
     if (sqlite3_column_type(stmt.get(), 0) == SQLITE_NULL) return 0;
     return sqlite3_column_int64(stmt.get(), 0);
