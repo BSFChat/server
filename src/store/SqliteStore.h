@@ -918,6 +918,9 @@ public:
     //
     // Refuses to apply to a redacted event. Returns false if the target does
     // not exist or is redacted.
+    //
+    // An edit that applies also tombstones the target's replacements beyond the
+    // newest edit_compaction::kKeptEditVersions (store/EditCompaction.h).
     bool apply_edit(const std::string& target_event_id, const std::string& replacement_event_id);
 
     // The replacement currently winning for an event, or nullopt if unedited.
@@ -1849,6 +1852,11 @@ private:
     // replacement, clearing the pointer when none is left. Caller must hold
     // mutex_.
     void reresolve_edit_locked(const std::string& room_id, const std::string& target_event_id);
+
+    // Tombstones `target_event_id`'s live replacements older than the newest
+    // edit_compaction::kKeptEditVersions, never the winning one. Returns how
+    // many it tombstoned. Caller must hold mutex_. See store/EditCompaction.h.
+    int compact_edits_locked(const std::string& target_event_id);
 
     // Every event that can carry `event_id`'s text: the event itself, then each
     // m.replace of it, transitively. Our own client chain-resolves an edit to

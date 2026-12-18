@@ -1,5 +1,6 @@
 #include "store/SqliteStore.h"
 #include "store/CallSignalling.h"
+#include "store/EditCompaction.h"
 #include "store/MediaReferences.h"
 #include "store/StoredContent.h"
 #include "auth/LocalAuth.h"
@@ -2831,6 +2832,18 @@ SqliteStore::get_room_events_paginated(const std::string& room_id, int limit,
     // is also why the probe row (limit + 1) is bound after the filter rather
     // than compensating for it: over-fetching to refill a page would make the
     // page size a leak of how much the ignored account has posted.
+    // A tombstoned edit — compacted (store/EditCompaction.h) or redacted — is
+    // never a row in anyone's timeline and carries no text to put in edit
+    // history, so it is not handed out. This is what keeps a page of history a
+    // page of messages in a room where a bot edits one board all day: such a
+    // room is ~99% edits, almost all of them compacted. Like the clauses
+    // around it, it is in the SQL, so the LIMIT counts rows that are returned
+    // and the cursor still comes from the last of them.
+    //
+    // Cheap to skip: a tombstone is a few dozen bytes, so walking past one in
+    // idx_events_room_stream order touches no overflow pages.
+    sql += " AND (e.replaces IS NULL OR e.redacted_by IS NULL)";
+
     if (ignoring_user) {
         sql += " AND (e.state_key IS NOT NULL OR NOT EXISTS ("
                "     SELECT 1 FROM ignored_users iu "
@@ -2984,8 +2997,73 @@ bool SqliteStore::apply_edit(const std::string& target_event_id,
     // Search must match what the timeline now shows. Re-derived from stored state
     // rather than from the replacement passed in, so this is correct however the
     // edit pointer got where it is.
-    if (applied) refresh_search_for_event_locked(target_event_id);
+    if (applied) {
+        refresh_search_for_event_locked(target_event_id);
+        // After the pointer has moved, so the edit that just won is the newest
+        // of the kept ones and can never be the one tombstoned. Best effort: the
+        // edit has landed either way, and a pass that fails here is redone by
+        // the next edit of the same message.
+        try {
+            compact_edits_locked(target_event_id);
+        } catch (const std::exception& e) {
+            get_logger()->warn("Edit compaction for {} failed: {}", target_event_id, e.what());
+        }
+    }
     return applied;
+}
+
+int SqliteStore::compact_edits_locked(const std::string& target_event_id) {
+    // The candidates come from idx_events_live_edits (schema v34), a partial
+    // index holding only un-tombstoned replacements, so this reads the kept
+    // ten plus whatever has just fallen out of the window: not the tens of
+    // thousands of tombstones a bot board accumulates under the same target.
+    std::vector<std::string> doomed;
+    {
+        auto sel = prepare(db_,
+            "SELECT e.event_id FROM events e "
+            " WHERE e.replaces = ?1 AND e.redacted_by IS NULL "
+            "   AND e.event_id <> IFNULL((SELECT t.edited_by FROM events t "
+            "                              WHERE t.event_id = ?1), '') "
+            " ORDER BY e.stream_position DESC LIMIT -1 OFFSET ?2");
+        sqlite3_bind_text(sel.get(), 1, target_event_id.c_str(), -1, SQLITE_TRANSIENT);
+        // The winner is excluded above, so the window it would have taken is
+        // given to the next newest: kKeptEditVersions in total, winner included.
+        sqlite3_bind_int(sel.get(), 2, edit_compaction::kKeptEditVersions - 1);
+        while (sqlite3_step(sel.get()) == SQLITE_ROW) {
+            doomed.push_back(column_text_or_empty(sel.get(), 0));
+        }
+    }
+    if (doomed.empty()) return 0;
+
+    exec("BEGIN IMMEDIATE");
+    try {
+        auto strip = prepare(db_,
+            std::string("UPDATE events SET ") + edit_compaction::kTombstoneSet +
+            " WHERE event_id = ? AND redacted_by IS NULL");
+        // The text is gone, so is anything it pointed at. Every version still
+        // shown — the original, the kept edits — has media_refs rows of its own
+        // (written at insert), so this never orphans an attachment on screen.
+        auto drop_media = prepare(db_, "DELETE FROM media_refs WHERE event_id = ?");
+        for (const auto& id : doomed) {
+            sqlite3_reset(strip.get());
+            sqlite3_bind_text(strip.get(), 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(strip.get()) != SQLITE_DONE) {
+                throw std::runtime_error(std::string("failed to tombstone edit: ") +
+                                         sqlite3_errmsg(db_));
+            }
+            sqlite3_reset(drop_media.get());
+            sqlite3_bind_text(drop_media.get(), 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(drop_media.get());
+        }
+        exec("COMMIT");
+    } catch (...) {
+        try {
+            exec("ROLLBACK");
+        } catch (...) {
+        }
+        throw;
+    }
+    return static_cast<int>(doomed.size());
 }
 
 std::optional<std::string> SqliteStore::get_edit_pointer(const std::string& event_id) {

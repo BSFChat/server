@@ -486,9 +486,9 @@ TEST(AuditMigration, FreshDatabaseGetsV13WithAnAppendOnlySchema) {
     // media-key generation, v28 the linked_identities table, v29 the
     // account_data / ignored_users / content_reports tables and
     // users.deactivated_at, v30 the updated_pos columns that let /sync deliver
-    // account data and read markers). This test's subject remains the v13
+    // account data and read markers, v34 edit compaction). This test's subject remains the v13
     // audit_log shape below.
-    EXPECT_EQ(kTargetSchemaVersion, 33);
+    EXPECT_EQ(kTargetSchemaVersion, 34);
 
     // AUTOINCREMENT, not a bare INTEGER PRIMARY KEY. Without it SQLite reuses
     // max(rowid) + 1, which is exactly the position-reuse defect v4 fixed for

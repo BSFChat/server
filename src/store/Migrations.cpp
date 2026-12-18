@@ -3,6 +3,7 @@
 #include "core/Logger.h"
 #include "identity/Localpart.h"
 #include "store/CallSignalling.h"
+#include "store/EditCompaction.h"
 
 #include <bsfchat/Constants.h>
 #include <bsfchat/Identifiers.h>
@@ -2073,6 +2074,57 @@ void migrate_v33(sqlite3* db, bool /*fresh_database*/) {
     exec(db, "CREATE INDEX IF NOT EXISTS idx_url_previews_fetched_at ON url_previews(fetched_at)");
 }
 
+void migrate_v34(sqlite3* db, bool fresh_database) {
+    // Edit compaction (store/EditCompaction.h).
+    //
+    // The index first: it is what SqliteStore::compact_edits_locked reads on
+    // every edit, and the backlog below uses it too. Partial on "a replacement
+    // that is not a tombstone", so it holds a few rows per edited message
+    // however many tombstones pile up behind them.
+    //
+    // Building it reads `replaces` and `redacted_by` from every row, and both
+    // sit after `content` in the record, so on a database full of large edits
+    // this one statement walks most of the file once. Measured on a copy of
+    // production (2.9 GB, 60k edits of ~46 KB): see the PR.
+    exec(db, "CREATE INDEX IF NOT EXISTS idx_events_live_edits "
+             "ON events(replaces, stream_position) "
+             "WHERE replaces IS NOT NULL AND redacted_by IS NULL");
+    if (fresh_database) return;
+
+    // The backlog: every live replacement outside its message's newest
+    // kKeptEditVersions, never the one the message currently shows. The same
+    // window apply_edit keeps from now on, so the two agree on what survives.
+    const auto kept = std::to_string(edit_compaction::kKeptEditVersions);
+    exec(db, "DROP TABLE IF EXISTS temp.v34_compact");
+    exec(db, R"(
+        CREATE TEMP TABLE v34_compact AS
+        SELECT r.event_id FROM (
+            SELECT event_id, replaces,
+                   ROW_NUMBER() OVER (PARTITION BY replaces
+                                      ORDER BY stream_position DESC) AS rn
+              FROM events
+             WHERE replaces IS NOT NULL AND redacted_by IS NULL
+        ) r
+         WHERE r.rn > )" + kept + R"(
+           AND NOT EXISTS (SELECT 1 FROM events t
+                            WHERE t.event_id = r.replaces AND t.edited_by = r.event_id)
+    )");
+    const int doomed = scalar_int(db, "SELECT COUNT(*) FROM temp.v34_compact");
+    if (doomed > 0) {
+        exec(db, std::string("UPDATE events SET ") + edit_compaction::kTombstoneSet +
+                     " WHERE event_id IN (SELECT event_id FROM temp.v34_compact)"
+                     "   AND redacted_by IS NULL");
+        // See compact_edits_locked: everything still on screen has refs of its own.
+        exec(db, "DELETE FROM media_refs WHERE event_id IN (SELECT event_id FROM temp.v34_compact)");
+        get_logger()->info(
+            "Schema v34: tombstoned {} superseded message edit(s), keeping the newest {} per "
+            "message. The space is reused by new writes; VACUUM (server stopped) returns it to "
+            "the filesystem.",
+            doomed, edit_compaction::kKeptEditVersions);
+    }
+    exec(db, "DROP TABLE temp.v34_compact");
+}
+
 using Step = void (*)(sqlite3*, bool);
 
 const std::vector<Step>& steps() {
@@ -2110,6 +2162,7 @@ const std::vector<Step>& steps() {
         migrate_v31,
         migrate_v32,
         migrate_v33,
+        migrate_v34,
     };
     return kMigrations;
 }

@@ -239,6 +239,14 @@ struct ResidueFixture {
         return store->get_room_events_paginated(room, 100, "b").first;
     }
 
+    // The row as stored. A redacted EDIT is a tombstone in the store but is not
+    // handed out by /messages at all (schema v34, store/EditCompaction.h): it
+    // is never a row of its own on any client, and leaving it out is stricter
+    // than sending an empty one. Its shape is checked here instead.
+    std::optional<RoomEvent> stored(const std::string& event_id) {
+        return store->get_event_by_id(event_id);
+    }
+
     std::optional<RoomEvent> from_timeline(const std::string& event_id) {
         for (const auto& ev : timeline()) {
             if (ev.event_id == event_id) return ev;
@@ -283,7 +291,9 @@ TEST(RedactionResidue, RedactingAnEditedMessageRemovesTheEditsText) {
     EXPECT_FALSE(f.timeline_contains(kSecret))
         << "the edit's text is still readable through /messages after redaction";
 
-    auto stripped = f.from_timeline(replacement);
+    EXPECT_FALSE(f.from_timeline(replacement).has_value())
+        << "a redacted edit is never a timeline row; /messages must not hand it out";
+    auto stripped = f.stored(replacement);
     ASSERT_TRUE(stripped.has_value()) << "the replacement row vanished; it should be a tombstone";
     EXPECT_EQ(stripped->content.data.value("body", ""), "");
     EXPECT_FALSE(stripped->content.data.contains("m.new_content"));
@@ -301,7 +311,8 @@ TEST(RedactionResidue, ARedactedEditKeepsItsRelationAndNothingElse) {
     auto replacement = f.edit(original, kSecret, "t2");
     ASSERT_TRUE(IsOk(f.redact(original, "r1")));
 
-    auto stripped = f.from_timeline(replacement);
+    EXPECT_FALSE(f.from_timeline(replacement).has_value());
+    auto stripped = f.stored(replacement);
     ASSERT_TRUE(stripped.has_value());
     const auto& content = stripped->content.data;
     ASSERT_TRUE(content.contains("m.relates_to")) << "the edit lost the link to what it replaced";
@@ -518,7 +529,8 @@ TEST(RedactionResidue, EarlierRedactionsAreRepairedOnUpgrade) {
 
     {
         ResidueFixture f(path, /*seed=*/false);
-        auto left_behind = f.from_timeline(replacement);
+        EXPECT_FALSE(f.from_timeline(replacement).has_value());
+        auto left_behind = f.stored(replacement);
         ASSERT_TRUE(left_behind.has_value());
         EXPECT_EQ(left_behind->content.data.value("body", ""), "")
             << "the upgrade left an old redaction's edit readable";

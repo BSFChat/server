@@ -33,6 +33,21 @@ FetchContent_Declare(
 )
 
 set(HTTPLIB_COMPILE ON CACHE BOOL "" FORCE)
+# Response compression: gzip and nothing else, decided here rather than by
+# whatever happens to be installed on the build machine.
+#
+# httplib turns each codec on only if it finds the library at configure time.
+# The Docker builder had no zlib headers, so every release image served every
+# response uncompressed (a 100-event history page left the origin at ~5 MB),
+# while a developer build with libbrotli-dev installed negotiated brotli at the
+# encoder's default quality 11, which took ~2 s of CPU per 4.6 MB page against
+# ~0.25 s for gzip. gzip is what every client and Cloudflare accept, and its
+# default level costs little next to building the JSON in the first place.
+# The Dockerfile installs zlib1g-dev; REQUIRE makes a builder without it a
+# configure error instead of another silently uncompressed image.
+set(HTTPLIB_REQUIRE_ZLIB ON CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
 set(SPDLOG_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(bsfchat_protocol spdlog httplib tomlplusplus)
